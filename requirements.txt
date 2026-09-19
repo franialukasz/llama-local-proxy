@@ -1,0 +1,18 @@
+# Wymagania dla llama-proxy (MLflow tracking)
+#
+# Instalacja:
+#   python -m venv .venv
+#   source .venv/bin/activate
+#   pip install -r requirements.txt
+#
+# Running the proxy (from venv, so that mlflow is available):
+#   .venv/bin/python3 llama_proxy.py
+#
+# Tracking server (separate terminal):
+#   .venv/bin/python3 -m mlflow server --host 127.0.0.1 --port 5000 \
+#       --backend-store-uri sqlite:///mlruns.db --default-artifact-root ./mlruns
+
+mlflow==3.15.2
+# anyio 4.15+ breaks starlette 1.6 - the mlflow server then returns 500
+# (AttributeError: module 'anyio' has no attribute 'from_thread')
+anyio==4.9.0

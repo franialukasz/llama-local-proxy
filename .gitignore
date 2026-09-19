@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+mcp_venv/
+
+# Downloaded llama.cpp binaries (managed by the updater)
+bin/llama.cpp/
+
+# Local configuration (use example.config.json as a template)
+config.json
+
+# MLflow tracking data
+mlflow.db
+mlflow.db-journal
+mlruns/
+mlartifacts/
+
+# Logs
+*.log

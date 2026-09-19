@@ -1,0 +1,88 @@
+{
+  "_comment": "Example config.json - all available parameters. Copy it as config.json and adjust. The '_comment' fields are ignored by the code.",
+
+  "paths": {
+    "model_dir": "/home/lukasz/.lmstudio/models",
+    "_comment_model_dir": "Directory scanned for .gguf models (recursively)",
+    "llama_home": "bin/llama.cpp",
+    "_comment_llama_home": "Where the updater installs llama.cpp (relative to the project directory or absolute)",
+    "llama_build_type": "auto",
+    "_comment_llama_build_type": "auto | plain | vulkan | cuda | cuda-cudart | rocm. auto = based on the current install. cuda-cudart = CUDA build + cudart/cublas package (when the system has no CUDA runtime)",
+    "llama_server_path": null,
+    "llama_server_dir": null,
+    "_comment_llama_server": "OPTIONAL fallback - used only when bin/llama.cpp/current is missing. null or missing fields = no fallback"
+  },
+
+  "ports": {
+    "proxy": 9999,
+    "server": 9998,
+    "mcp": 9997
+  },
+
+  "defaults": {
+    "model": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+    "_comment_model": "Model loaded at proxy startup (file name or a fragment of it)",
+    "context": 110000,
+    "_comment_context": "Default context size (tokens)"
+  },
+
+  "model_contexts": {
+    "_comment": "Fragment of the model name (in the path) -> context size for that model",
+    "gemma-4-31B": 60000,
+    "Qwen3.6-27B": 90000,
+    "Qwen3.8-27B": 110000
+  },
+
+  "sampling": {
+    "temp": 0.6,
+    "top_k": 20,
+    "top_p": 0.95,
+    "min_p": 0.05,
+    "repeat_penalty": 1.0,
+    "presence_penalty": 0.0
+  },
+
+  "speculation": {
+    "_comment": "Speculative decoding parameters (ngram + MTP). MTP is used only for models with 'MTP' in the name or Qwen3.6/3.8",
+    "ngram_mod_n_match": 8,
+    "ngram_mod_n_min": 8,
+    "ngram_mod_n_max": 16,
+    "ngram_map_k4v_size_n": 6,
+    "ngram_map_k4v_size_m": 12,
+    "ngram_map_k4v_min_hits": 2,
+    "mtp_draft_n_max": 5,
+    "mtp_draft_p_min": 0.05
+  },
+
+  "server": {
+    "_comment": "llama-server startup options",
+    "batch_size": 1024,
+    "ubatch_size": 1024,
+    "cache_reuse": 256,
+    "cache_type_v": "q8_0",
+    "cache_type_k": "q8_0",
+    "flash_attention": 1,
+    "n_gpu_layers": "all",
+    "no_warmup": true,
+    "n_parallel": 1,
+    "jinja": true,
+    "host": "0.0.0.0"
+  },
+
+  "logs": {
+    "proxy_file": "proxy_debug.log",
+    "server_stderr_file": "llama_server_stderr.log",
+    "_comment": "Relative paths are relative to the directory where the proxy was started"
+  },
+
+  "mlflow": {
+    "enabled": true,
+    "_comment_enabled": "Whether to log requests to MLflow tracking",
+    "tracking_uri": "http://127.0.0.1:5000",
+    "experiment": "llama_proxy",
+    "log_prompts": true,
+    "auto_start_server": true,
+    "_comment_auto_start_server": "Whether the proxy should start the mlflow server itself (when it is not running)",
+    "backend_store_uri": "sqlite:///mlflow.db"
+  }
+}
