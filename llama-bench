@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""llama-bench - list the models and benchmark one with the default parameters.
+
+Usage:
+  llama-bench                 interactive: pick a model from the list
+  llama-bench <model>         benchmark the given model (substring match)
+  llama-bench --list          only list the models
+
+The benchmark always uses the benchy defaults from config.json
+(depths/pp/tg/runs/concurrency). The proxy must be running.
+"""
+import os
+import sys
+import urllib.request
+
+base_dir = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, base_dir)
+
+import llama_benchy  # noqa: E402
+
+CFG = llama_benchy.CFG
+
+
+def proxy_alive():
+    try:
+        with urllib.request.urlopen(
+            f"http://localhost:{CFG['ports']['proxy']}/global/health", timeout=2
+        ) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def main():
+    args = sys.argv[1:]
+    if "--list" in args or "-l" in args:
+        for i, n in enumerate(llama_benchy.list_models(), 1):
+            print(f"{i:3}. {n}")
+        return 0
+
+    model = None
+    if args:
+        model = llama_benchy.resolve_model(args[0], llama_benchy.list_models())
+        if not model:
+            print(f"No unique model matching: {args[0]}")
+            return 1
+
+    if not proxy_alive():
+        print(f"Proxy is not running on port {CFG['ports']['proxy']} - start it first: python llama_proxy.py")
+        return 1
+
+    return 0 if llama_benchy.run_interactive(model=model) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

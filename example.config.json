@@ -84,5 +84,32 @@
     "auto_start_server": true,
     "_comment_auto_start_server": "Whether the proxy should start the mlflow server itself (when it is not running)",
     "backend_store_uri": "sqlite:///mlflow.db"
+  },
+
+  "benchy": {
+    "_comment": "llama-benchy integration (performance benchmarking of served models)",
+    "prompt_at_startup": true,
+    "_comment_prompt_at_startup": "Ask 'Run a benchmark now?' right after the proxy starts (TTY only)",
+    "repo_path": "/path/to/llama-benchy",
+    "_comment_repo_path": "Local clone of the llama-benchy repository (relative to the project dir or absolute)",
+    "runner": "auto",
+    "_comment_runner": "auto | venv | uv. How to launch a local clone (auto = use the repo .venv if present, else uv)",
+    "package": "llama-benchy",
+    "_comment_package": "PyPI package installed automatically when no local clone is available (version can be pinned, e.g. llama-benchy==0.4.0)",
+    "install_dir": "bin/llama-benchy",
+    "_comment_install_dir": "Where the auto-installed llama-benchy venv lives (relative or absolute)",
+    "auto_install": true,
+    "_comment_auto_install": "Whether the proxy may install llama-benchy from PyPI on first benchmark run",
+    "base_url": null,
+    "_comment_base_url": "OpenAI-compatible URL the benchmark talks to. null = http://localhost:<proxy port>/v1",
+    "results_dir": "bench_results",
+    "_comment_results_dir": "Where benchmark results and logs are written (relative or absolute)",
+    "result_format": "json",
+    "_comment_result_format": "md | json | csv",
+    "default_depths": [0, 4096, 8192, 16384],
+    "default_pp": [2048],
+    "default_tg": [32],
+    "default_runs": 3,
+    "default_concurrency": [1]
   }
 }

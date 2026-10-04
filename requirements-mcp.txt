@@ -1,0 +1,8 @@
+# Requirements for the MCP server (separate venv: mcp_venv)
+#
+# Setup:
+#   python -m venv mcp_venv
+#   mcp_venv/bin/pip install -r requirements-mcp.txt
+
+mcp
+httpx

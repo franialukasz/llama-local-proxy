@@ -14,6 +14,7 @@ import socket
 from collections import deque
 from mlflow_tracker import MLflowTracker
 import llama_updater
+import llama_benchy
 
 # --- VENV BOOTSTRAP ---
 # Launched with the system python and .venv exists? Re-exec inside the venv (mlflow).
@@ -484,6 +485,41 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(200, llama_updater.get_state())
             return
 
+        # Models that can be benchmarked (all .gguf on disk)
+        if self.path == "/proxy/bench-models":
+            models = get_models_map()
+            seen = set()
+            unique = []
+            for name in sorted(models.keys()):
+                base = name.removesuffix(".gguf")
+                if base not in seen:
+                    seen.add(base)
+                    preferred = name
+                    if not name.endswith(".gguf") and (name + ".gguf") in models:
+                        preferred = name + ".gguf"
+                    unique.append(preferred)
+            self.send_json(200, {"models": unique})
+            return
+
+        # State of the current/last llama-benchy run
+        if self.path == "/proxy/bench-status":
+            self.send_json(200, llama_benchy.get_state())
+            return
+
+        # Last saved benchmark result (if any)
+        if self.path.startswith("/proxy/bench-result"):
+            st = llama_benchy.get_state()
+            rf = st.get("result_file")
+            if not rf or not os.path.exists(rf):
+                self.send_json_error(404, "No benchmark result available yet")
+                return
+            try:
+                with open(rf, "r") as f:
+                    self.send_json(200, json.load(f))
+            except Exception as e:
+                self.send_json_error(500, f"Failed to read result: {e}")
+            return
+
         # Proxy status: current model + queue
         if self.path == "/proxy/status":
             with lock:
@@ -542,6 +578,66 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(202 if running else 200, {"started": running, "state": st})
             return
 
+        # Install llama-benchy in the background (no-op if already available)
+        if self.path.split("?")[0] == "/proxy/bench-setup":
+            st = llama_benchy.setup()
+            running = st["status"] in ("installing", "running")
+            self.send_json(202 if running else 200, {"started": running, "state": st})
+            return
+
+        # Start a llama-benchy benchmark.
+        # Query params: model (required), depths/pp/tg/concurrency (comma-separated ints),
+        # runs, tokenizer, format, book_url, latency_mode, and bools: exact_tg, no_cache,
+        # no_warmup, skip_coherence. Lists/ints fall back to benchy defaults in config.json.
+        if self.path.split("?")[0] == "/proxy/bench":
+            from urllib.parse import urlparse, parse_qs
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            model = q.get("model")
+            if not model:
+                self.send_json_error(400, "Missing required query param: model")
+                return
+
+            def as_int_list(key):
+                v = q.get(key)
+                if not v:
+                    return None
+                try:
+                    return [int(x) for x in str(v).split(",") if x.strip()]
+                except ValueError:
+                    self.send_json_error(400, f"Param '{key}' must be comma-separated ints")
+                    return None
+
+            def as_bool(key):
+                return str(q.get(key, "")).lower() in ("1", "true", "yes")
+
+            runs = None
+            if q.get("runs"):
+                try:
+                    runs = int(q["runs"])
+                except ValueError:
+                    self.send_json_error(400, "Param 'runs' must be an int")
+                    return
+
+            st = llama_benchy.start(
+                model=model,
+                depths=as_int_list("depths"),
+                pp=as_int_list("pp"),
+                tg=as_int_list("tg"),
+                runs=runs,
+                concurrency=as_int_list("concurrency"),
+                tokenizer=q.get("tokenizer"),
+                exact_tg=as_bool("exact_tg"),
+                no_cache=as_bool("no_cache"),
+                latency_mode=q.get("latency_mode"),
+                no_warmup=as_bool("no_warmup"),
+                skip_coherence=as_bool("skip_coherence"),
+                book_url=q.get("book_url"),
+                result_format=q.get("format"),
+            )
+            running = st["status"] == "running"
+            self.send_json(202 if running else 200, {"started": running, "state": st})
+            return
+
         content_length = int(self.headers.get('Content-Length', 0))
         body = self.rfile.read(content_length)
 
@@ -596,6 +692,7 @@ def signal_handler(sig, frame):
                 os.killpg(os.getpgid(mcp_process.pid), signal.SIGKILL)
             except Exception:
                 pass
+    llama_benchy.stop()
     TRACKER.shutdown()
     stop_mlflow_server()
     stop_llama_server()
@@ -672,22 +769,38 @@ def run_proxy():
     print(f"Logs: {LOG_FILE}")
     print(f"===========================\n")
 
+    # HTTP server in a background thread - the main thread stays free for
+    # the interactive benchmark prompt below
     socketserver.ThreadingTCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(("", PROXY_PORT), ProxyHandler) as httpd:
+    httpd = socketserver.ThreadingTCPServer(("", PROXY_PORT), ProxyHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    # Optional benchmark right after startup (TTY only, benchy.prompt_at_startup)
+    if sys.stdin.isatty() and CFG.get("benchy", {}).get("prompt_at_startup", True):
         try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
-            print("\n[Proxy] Shutting down...")
-        finally:
-            if mcp_process and mcp_process.poll() is None:
-                try:
-                    os.killpg(os.getpgid(mcp_process.pid), signal.SIGTERM)
-                    mcp_process.wait(timeout=3)
-                except Exception:
-                    pass
-            TRACKER.shutdown()
-            stop_mlflow_server()
-            stop_llama_server()
+            ans = input("[bench] Run a benchmark now? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+        if ans in ("y", "yes"):
+            llama_benchy.run_interactive()
+        print("[Proxy] The proxy keeps running - press Ctrl+C to stop.\n")
+
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        print("\n[Proxy] Shutting down...")
+    finally:
+        llama_benchy.stop()
+        httpd.shutdown()
+        if mcp_process and mcp_process.poll() is None:
+            try:
+                os.killpg(os.getpgid(mcp_process.pid), signal.SIGTERM)
+                mcp_process.wait(timeout=3)
+            except Exception:
+                pass
+        TRACKER.shutdown()
+        stop_mlflow_server()
+        stop_llama_server()
 
 if __name__ == "__main__":
     try:

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Global CLI wrapper - starts the proxy from the project directory.
+# Works both as ./llama-proxy and via the symlink in ~/.local/bin.
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+DIR="$(cd "$(dirname "$SELF")" && pwd)"
+exec python3 "$DIR/llama_proxy.py" "$@"

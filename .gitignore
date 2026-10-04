@@ -10,6 +10,9 @@ mcp_venv/
 # Downloaded llama.cpp binaries (managed by the updater)
 bin/llama.cpp/
 
+# Auto-installed llama-benchy venv
+bin/llama-benchy/
+
 # Local configuration (use example.config.json as a template)
 config.json
 
@@ -19,5 +22,11 @@ mlflow.db-journal
 mlruns/
 mlartifacts/
 
+# Benchmark results and logs
+bench_results/
+
 # Logs
 *.log
+
+# Local dev-machine provisioning (ansible)
+provisioning/

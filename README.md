@@ -8,16 +8,21 @@ Local OpenAI-compatible proxy for llama.cpp with dynamic model switching, llama.
 - Dynamic model loading/switching between requests (FIFO queue)
 - llama.cpp auto-update from GitHub releases (progress + interactive prompt at startup)
 - Optional MLflow tracking of every request (prompt, response, tokens, duration)
+- Benchmarking via [llama-benchy](https://github.com/eugr/llama-benchy) (auto-installed from PyPI on first use)
 - MCP server exposing proxy status and updates as tools
 
-## Quick start
+## Quick start (fresh clone)
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp example.config.json config.json   # then edit model_dir, ports, default model
-python llama_proxy.py
+git clone <repo> && cd llama-proxy
+./setup.sh                # venvs + deps + config.json + global CLI (idempotent)
+# edit config.json: model_dir, defaults.model, ports
+llama-proxy               # works from any directory
 ```
+
+`setup.sh` creates `.venv` (mlflow) and `mcp_venv` (MCP server), copies
+`example.config.json` to `config.json` (if missing) and installs the global
+commands `llama-proxy` / `llama-bench` (symlinks in `~/.local/bin`).
 
 Default ports: proxy `9999`, llama-server `9998`, MCP `9997`.
 
@@ -28,12 +33,42 @@ Default ports: proxy `9999`, llama-server `9998`, MCP `9997`.
 | `GET /proxy/status` | current model, server state, queue |
 | `GET /proxy/llama-status?force=1` | installed vs latest llama.cpp |
 | `POST /proxy/llama-update?force=1` | update llama.cpp |
+| `GET /proxy/bench-models` | models available for benchmarking |
+| `POST /proxy/bench?model=<name>` | run a llama-benchy benchmark (auto-installs benchy on first use) |
+| `POST /proxy/bench-setup` | pre-install llama-benchy |
+| `GET /proxy/bench-status` | progress of the current/last benchmark |
+| `GET /proxy/bench-result` | last saved result (JSON) |
 | `GET /global/health` | health check |
+
+## Benchmarking
+
+llama-benchy is installed automatically from PyPI into `bin/llama-benchy/.venv`
+on the first benchmark run (or pre-installed with `POST /proxy/bench-setup`).
+A local clone can take priority via `benchy.repo_path` in `config.json`.
+
+Two ways to run it:
+
+1. **At proxy startup** - after everything is up, the proxy asks
+   `[bench] Run a benchmark now? [y/N]` (TTY only, `benchy.prompt_at_startup`).
+   Pick a model and it runs with the default parameters.
+2. **Standalone CLI** - `./llama-bench` (interactive), `./llama-bench <model>`
+   or `./llama-bench --list`.
+
+```bash
+curl -X POST "http://localhost:9999/proxy/bench?model=Qwen3.8-27B-UD-Q4_K_XL.gguf"
+curl "http://localhost:9999/proxy/bench-status"
+curl "http://localhost:9999/proxy/bench-result"
+```
+
+Optional params: `depths, pp, tg, runs, concurrency, tokenizer, format,
+book_url, latency_mode, exact_tg, no_cache, no_warmup, skip_coherence`
+(lists comma-separated).
 
 ## Files
 
 - `llama_proxy.py` - main proxy
 - `llama_updater.py` - llama.cpp updater
 - `llama_mcp_server.py` - MCP server
+- `llama_benchy.py` - llama-benchy integration (auto-install + benchmark runs)
 - `mlflow_tracker.py` - MLflow tracking
 - `example.config.json` - configuration template
