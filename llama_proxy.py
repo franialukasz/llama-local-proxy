@@ -1,4 +1,6 @@
 import http.server
+import hmac
+import secrets
 import socketserver
 import subprocess
 import json
@@ -11,6 +13,7 @@ import urllib.error
 import threading
 import logging
 import socket
+import re
 from collections import deque
 from mlflow_tracker import MLflowTracker
 import llama_updater
@@ -41,13 +44,29 @@ PROXY_PORT = CFG["ports"]["proxy"]
 SERVER_PORT = CFG["ports"]["server"]
 MCP_PORT = CFG["ports"]["mcp"]
 LOG_FILE = CFG["logs"]["proxy_file"]
+if not os.path.isabs(LOG_FILE):
+    LOG_FILE = os.path.join(base_dir, LOG_FILE)
 SERVER_STDERR_FILE = CFG["logs"]["server_stderr_file"]
+if not os.path.isabs(SERVER_STDERR_FILE):
+    SERVER_STDERR_FILE = os.path.join(base_dir, SERVER_STDERR_FILE)
+LOG_DIR = os.path.dirname(LOG_FILE)
+os.makedirs(LOG_DIR, exist_ok=True)
 DEFAULT_MODEL = CFG["defaults"]["model"]
 DEFAULT_CONTEXT = CFG["defaults"]["context"]
 MODEL_CONTEXTS = CFG["model_contexts"]
 SAMPLING = CFG["sampling"]
 SPEC = CFG["speculation"]
 SERVER_OPTS = CFG["server"]
+
+# --- SECURITY ---
+# Access mode: "local" = no auth/limits, "internet" = API key + limits.
+# Picked at startup (security.mode in config.json or an interactive prompt)
+# and applied by configure_security() below.
+SEC = CFG.get("security", {})
+API_KEY = (SEC.get("api_key") or "").strip() or None
+MAX_BODY_MB = int(SEC.get("max_body_mb", 10))
+RATE_LIMIT_PER_MIN = int(SEC.get("rate_limit_per_minute", 60))
+MAX_BODY_BYTES = MAX_BODY_MB * 1024 * 1024
 
 # --- LOGGING ---
 logging.basicConfig(
@@ -68,6 +87,7 @@ CAPTURE_LIMIT = 2 * 1024 * 1024  # max bytes of the response kept for logging
 current_model_path = None
 server_process = None
 mcp_process = None
+mcp_log_file = None
 mlflow_server_process = None
 lock = threading.Lock()
 
@@ -109,6 +129,78 @@ class FIFOTurn:
 
 turn = FIFOTurn()
 
+class RateLimiter:
+    """Sliding window per client IP: at most N requests per 60 seconds."""
+    def __init__(self, max_per_minute):
+        self._max = max_per_minute
+        self._hits = {}
+        self._lock = threading.Lock()
+
+    def allow(self, ip):
+        if not self._max:
+            return True
+        now = time.time()
+        with self._lock:
+            dq = self._hits.get(ip)
+            if dq is None:
+                dq = self._hits[ip] = deque()
+            while dq and now - dq[0] > 60:
+                dq.popleft()
+            if len(dq) >= self._max:
+                return False
+            dq.append(now)
+            if len(self._hits) > 1000:
+                stale = [k for k, v in self._hits.items() if not v or now - v[-1] > 120]
+                for k in stale:
+                    del self._hits[k]
+            return True
+
+rate_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
+
+def _save_api_key(key):
+    """Persists a generated API key to config.json (security.api_key)."""
+    path = os.path.join(base_dir, "config.json")
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+        data.setdefault("security", {})["api_key"] = key
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+    except Exception as e:
+        logger.error(f"Failed to save the API key to config.json: {e}")
+
+def _pick_security_mode():
+    """security.mode from config.json, else an interactive prompt (TTY),
+    else 'local' with a warning (non-interactive start, e.g. systemd)."""
+    mode = str(SEC.get("mode") or "").strip().lower()
+    if mode in ("local", "internet"):
+        return mode
+    if sys.stdin.isatty():
+        try:
+            ans = input("[security] Access mode? [l]ocal (no auth) / [i]nternet (API key + limits) [i]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "i"
+        return "local" if ans in ("l", "local") else "internet"
+    logger.warning("security.mode not set in config.json and no TTY - defaulting to 'local' (no auth)!")
+    return "local"
+
+def configure_security(mode):
+    """Applies the access mode: 'local' = no auth/limits, 'internet' = API key + limits."""
+    global API_KEY, MAX_BODY_BYTES, RATE_LIMIT_PER_MIN, rate_limiter
+    if mode == "internet":
+        if not API_KEY:
+            API_KEY = secrets.token_hex(24)
+            _save_api_key(API_KEY)
+            logger.info("No security.api_key in config.json - generated a new one and saved it to config.json")
+        MAX_BODY_BYTES = MAX_BODY_MB * 1024 * 1024
+        RATE_LIMIT_PER_MIN = int(SEC.get("rate_limit_per_minute", 60))
+    else:
+        API_KEY = None
+        MAX_BODY_BYTES = 0
+        RATE_LIMIT_PER_MIN = 0
+    rate_limiter = RateLimiter(RATE_LIMIT_PER_MIN)
+
 def get_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -118,6 +210,121 @@ def get_local_ip():
         return ip
     except Exception:
         return "N/A"
+
+
+def _port_socket_states(port):
+    """Counts sockets bound to the given local port, keyed by TCP state
+    (from /proc/net/tcp): '0A' = LISTEN, '06' = TIME_WAIT, ..."""
+    states = {}
+    hex_port = f"{port:04X}"
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r") as f:
+                lines = f.readlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            if parts[1].rsplit(":", 1)[-1] == hex_port:
+                states[parts[3]] = states.get(parts[3], 0) + 1
+    return states
+
+def _connectable(port, host, attempts=10, timeout=0.2):
+    for _ in range(attempts):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+def _is_port_in_use(port, host="127.0.0.1"):
+    """True when the port cannot be bound: a LISTEN socket exists (even one
+    that no longer accepts connections - a hung or shutting-down process)
+    or something is actively accepting."""
+    if _port_socket_states(port).get("0A", 0) > 0:
+        return True
+    return _connectable(port, host)
+
+
+def _find_pids_bound_to_port(port):
+    pids = set()
+    try:
+        out = subprocess.check_output(["ss", "-lntp", f"sport = :{port}"], stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        out = ""
+    for line in out.splitlines():
+        match = re.search(r"pid=(\d+)", line)
+        if match:
+            pids.add(int(match.group(1)))
+    if pids:
+        return sorted(pids)
+    try:
+        out = subprocess.check_output(["lsof", "-n", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"], stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    for item in out.splitlines():
+        try:
+            pids.add(int(item.strip()))
+        except ValueError:
+            continue
+    return sorted(pids)
+
+
+def _signal_pid(pid, sig):
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == pid:
+            # The process leads its own group (started via setsid) -
+            # signaling the group is safe.
+            os.killpg(pgid, sig)
+            return
+    except (AttributeError, OSError, ProcessLookupError):
+        pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _ensure_port_free(port, host="127.0.0.1", time_wait_timeout=65):
+    """Makes sure the port is bindable: kills stale listeners (including hung
+    ones that no longer accept connections) and waits out leftover TIME_WAIT
+    sockets - llama-server does not set SO_REUSEADDR, so a recent server-side
+    close blocks a fresh bind for up to ~60s."""
+    while True:
+        states = _port_socket_states(port)
+        if states.get("0A", 0) == 0 and not _connectable(port, host):
+            if states.get("06", 0) > 0:
+                logger.warning(f"Port {port} has leftover TIME_WAIT sockets - waiting up to {time_wait_timeout}s for them to clear...")
+                deadline = time.time() + time_wait_timeout
+                while time.time() < deadline:
+                    if _port_socket_states(port).get("06", 0) == 0:
+                        return True
+                    time.sleep(1)
+                logger.error(f"Port {port} is still in TIME_WAIT after {time_wait_timeout}s.")
+                return False
+            return True
+        pids = _find_pids_bound_to_port(port)
+        if not pids:
+            logger.warning(f"Port {port} is busy, but no PID could be identified; cannot safely reclaim it.")
+            return False
+        logger.warning(f"Port {port} is already in use by PID(s): {pids}. Cleaning up stale process.")
+        for pid in pids:
+            _signal_pid(pid, signal.SIGTERM)
+        deadline = time.time() + 5
+        while time.time() < deadline and _is_port_in_use(port, host):
+            time.sleep(0.2)
+        if _is_port_in_use(port, host):
+            for pid in _find_pids_bound_to_port(port):
+                _signal_pid(pid, signal.SIGKILL)
+            time.sleep(0.5)
+        if _is_port_in_use(port, host):
+            logger.error(f"Port {port} is still occupied after cleanup attempt.")
+            return False
+
 
 def get_models_map():
     models = {}
@@ -132,6 +339,12 @@ def get_models_map():
 
 def start_llama_server(model_path):
     global server_process, current_model_path
+
+    # A stale llama-server may keep the port alive after the proxy process was restarted.
+    if server_process is None or server_process.poll() is not None:
+        if not _ensure_port_free(SERVER_PORT, SERVER_OPTS.get("host", "127.0.0.1")):
+            logger.error(f"Cannot start llama-server because port {SERVER_PORT} is still occupied by another process.")
+            return False
 
     # Dynamic path to llama.cpp (an update does not require restarting the proxy)
     llama_server_path, llama_server_dir = llama_updater.resolve_llama_server()
@@ -205,19 +418,27 @@ def start_llama_server(model_path):
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = llama_server_dir + ":" + env.get("LD_LIBRARY_PATH", "")
 
-    stderr_file = open(SERVER_STDERR_FILE, "w")
-    server_process = subprocess.Popen(
-        cmd, preexec_fn=os.setsid, env=env,
-        stdout=stderr_file, stderr=subprocess.STDOUT
-    )
+    host = SERVER_OPTS.get("host", "127.0.0.1")
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        stderr_file = open(SERVER_STDERR_FILE, "w")
+        server_process = subprocess.Popen(
+            cmd, preexec_fn=os.setsid, env=env,
+            stdout=stderr_file, stderr=subprocess.STDOUT
+        )
 
-    # Check whether the process died right away
-    time.sleep(0.5)
-    poll_result = server_process.poll()
-    if poll_result is not None:
+        # Check whether the process died right away
+        time.sleep(0.5)
+        poll_result = server_process.poll()
+        if poll_result is None:
+            break
         stderr_file.close()
         with open(SERVER_STDERR_FILE, "r") as f:
             err_content = f.read()
+        if "couldn't bind" in err_content and attempt < max_attempts:
+            logger.warning(f"llama-server could not bind port {SERVER_PORT} (attempt {attempt}/{max_attempts}) - waiting for the port to be fully free and retrying...")
+            _ensure_port_free(SERVER_PORT, host, time_wait_timeout=15)
+            continue
         logger.error(f"llama-server exited immediately! Return code: {poll_result}")
         logger.error(f"STDERR:\n{err_content}")
         logger.error(f"Try running it manually: {' '.join(cmd)}")
@@ -225,8 +446,9 @@ def start_llama_server(model_path):
 
     stderr_file.close()
     
-    logger.info("Waiting for the server to be ready...")
-    for i in range(60):
+    ready_timeout = int(CFG.get("defaults", {}).get("ready_timeout_s", 300))
+    logger.info(f"Waiting for the server to be ready (timeout: {ready_timeout}s)...")
+    for i in range(ready_timeout):
         try:
             with urllib.request.urlopen(f"http://localhost:{SERVER_PORT}/v1/models", timeout=1) as resp:
                 if resp.getcode() == 200:
@@ -237,18 +459,34 @@ def start_llama_server(model_path):
             if i % 10 == 0:
                 logger.debug(f"Waiting... ({i}s)")
         time.sleep(1)
-    logger.error("Server did not start in time!")
+    logger.error(f"Server did not start in {ready_timeout}s - killing it.")
+    try:
+        os.killpg(os.getpgid(server_process.pid), signal.SIGKILL)
+    except Exception:
+        pass
+    server_process = None
     return False
 
 def stop_llama_server():
     global server_process, current_model_path
     if server_process:
-        logger.info("Stopping the current server...")
-        try:
-            os.killpg(os.getpgid(server_process.pid), signal.SIGTERM)
-            server_process.wait(timeout=10)
-        except Exception as e:
-            logger.error(f"Error while stopping: {e}")
+        proc = server_process
+        if proc.poll() is None:
+            logger.info("Stopping the current server...")
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                logger.warning("llama-server did not stop within 10s - forcing it (SIGKILL)")
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    proc.wait(timeout=5)
+                except Exception as e:
+                    logger.error(f"Error while stopping: {e}")
+            except Exception as e:
+                logger.error(f"Error while stopping: {e}")
+        else:
+            logger.info(f"llama-server already exited (code {proc.returncode})")
         server_process = None
     current_model_path = None
 
@@ -290,7 +528,7 @@ def start_mlflow_server():
         if not os.path.isabs(rel):
             backend = "sqlite:///" + os.path.join(base_dir, rel)
 
-    log_file = os.path.join(base_dir, "mlflow_server.log")
+    log_file = os.path.join(base_dir, "logs", "mlflow_server.log")
     cmd = [venv_py, "-m", "mlflow", "server",
            "--backend-store-uri", backend,
            "--host", host, "--port", str(port)]
@@ -381,6 +619,37 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(data, ensure_ascii=False).encode('utf-8'))
 
+    def _authorized(self):
+        """True when the request carries the configured API key
+        ('Authorization: Bearer <key>' or 'X-API-Key: <key>').
+        Always True when no key is configured."""
+        if not API_KEY:
+            return True
+        key = None
+        auth = self.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            key = auth[7:].strip()
+        if not key:
+            key = self.headers.get("X-API-Key")
+        if not key:
+            return False
+        try:
+            return hmac.compare_digest(key.encode('utf-8'), API_KEY.encode('utf-8'))
+        except Exception:
+            return False
+
+    def _check_access(self):
+        """Auth + rate limit gate. Returns True when the request may proceed."""
+        if not self._authorized():
+            logger.warning(f"401 Unauthorized: {self.client_address[0]} {self.command} {self.path}")
+            self.send_json_error(401, "Unauthorized - missing or invalid API key")
+            return False
+        if not rate_limiter.allow(self.client_address[0]):
+            logger.warning(f"429 Rate limit exceeded: {self.client_address[0]} {self.path}")
+            self.send_json_error(429, "Rate limit exceeded - too many requests")
+            return False
+        return True
+
     def handle_forward(self, method, body=None):
         """Forwards the request to llama-server.
         Returns a dict with the status and the response body (for mlflow logging)."""
@@ -458,6 +727,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         logger.debug(f"GET {self.path}")
+
+        if not self._check_access():
+            return
 
         # Health check endpoint
         if self.path == "/global/health" or self.path == "/health":
@@ -570,6 +842,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self.handle_forward('GET')
 
     def do_POST(self):
+        if not self._check_access():
+            return
+
         # Update llama.cpp from GitHub releases (force=1 = force re-download)
         if self.path == "/proxy/llama-update":
             force = "force=1" in self.path
@@ -604,8 +879,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 try:
                     return [int(x) for x in str(v).split(",") if x.strip()]
                 except ValueError:
-                    self.send_json_error(400, f"Param '{key}' must be comma-separated ints")
-                    return None
+                    raise ValueError(f"Param '{key}' must be comma-separated ints")
 
             def as_bool(key):
                 return str(q.get(key, "")).lower() in ("1", "true", "yes")
@@ -618,27 +892,35 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json_error(400, "Param 'runs' must be an int")
                     return
 
-            st = llama_benchy.start(
-                model=model,
-                depths=as_int_list("depths"),
-                pp=as_int_list("pp"),
-                tg=as_int_list("tg"),
-                runs=runs,
-                concurrency=as_int_list("concurrency"),
-                tokenizer=q.get("tokenizer"),
-                exact_tg=as_bool("exact_tg"),
-                no_cache=as_bool("no_cache"),
-                latency_mode=q.get("latency_mode"),
-                no_warmup=as_bool("no_warmup"),
-                skip_coherence=as_bool("skip_coherence"),
-                book_url=q.get("book_url"),
-                result_format=q.get("format"),
-            )
+            try:
+                st = llama_benchy.start(
+                    model=model,
+                    depths=as_int_list("depths"),
+                    pp=as_int_list("pp"),
+                    tg=as_int_list("tg"),
+                    runs=runs,
+                    concurrency=as_int_list("concurrency"),
+                    tokenizer=q.get("tokenizer"),
+                    exact_tg=as_bool("exact_tg"),
+                    no_cache=as_bool("no_cache"),
+                    latency_mode=q.get("latency_mode"),
+                    no_warmup=as_bool("no_warmup"),
+                    skip_coherence=as_bool("skip_coherence"),
+                    book_url=q.get("book_url"),
+                    result_format=q.get("format"),
+                )
+            except ValueError as e:
+                self.send_json_error(400, str(e))
+                return
             running = st["status"] == "running"
             self.send_json(202 if running else 200, {"started": running, "state": st})
             return
 
-        content_length = int(self.headers.get('Content-Length', 0))
+        content_length = int(self.headers.get('Content-Length', 0) or 0)
+        if MAX_BODY_BYTES and content_length > MAX_BODY_BYTES:
+            logger.warning(f"413 Body too large: {content_length} bytes from {self.client_address[0]}")
+            self.send_json_error(413, f"Request body too large (max {MAX_BODY_BYTES // (1024 * 1024)} MB)")
+            return
         body = self.rfile.read(content_length)
 
         logger.info(f"POST {self.path} | Len: {content_length}")
@@ -709,13 +991,26 @@ def run_proxy():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
+    # Access mode (before the MCP server starts, so it can read a freshly
+    # generated key from config.json)
+    mode = _pick_security_mode()
+    configure_security(mode)
+    if API_KEY:
+        logger.info(f"Access mode: INTERNET (API key auth, rate limit: {RATE_LIMIT_PER_MIN or 'off'} req/min/IP, max body: {MAX_BODY_BYTES // (1024*1024)} MB)")
+    else:
+        logger.info("Access mode: LOCAL (no authentication, no limits)")
+
     # Auto-start MCP server if venv exists
     base_dir = os.path.dirname(os.path.abspath(__file__))
     mcp_script = os.path.join(base_dir, "llama_mcp_server.py")
     venv_python = os.path.join(base_dir, "mcp_venv", "bin", "python3")
     if os.path.exists(venv_python) and os.path.exists(mcp_script):
+        # A stale MCP server from a previous proxy run may still hold the port
+        _ensure_port_free(MCP_PORT)
         logger.info(f"Starting MCP server in the background (port {MCP_PORT})...")
-        mcp_process = subprocess.Popen([venv_python, mcp_script], preexec_fn=os.setsid, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        global mcp_log_file
+        mcp_log_file = open(os.path.join(base_dir, "logs", "mcp_server.log"), "a")
+        mcp_process = subprocess.Popen([venv_python, mcp_script], preexec_fn=os.setsid, stdout=mcp_log_file, stderr=subprocess.STDOUT)
 
     # Auto-start MLflow tracking server
     start_mlflow_server()
@@ -766,12 +1061,14 @@ def run_proxy():
     print(f"llama.cpp:   {llama_ver or '?'} ({llama_bt}) -> {llama_bin}")
     print(f"Default Model: {DEFAULT_MODEL}")
     print(f"MLflow:      {TRACKER.status()} ({TRACKER.tracking_uri})")
+    print(f"Access:      {'INTERNET - API key required' if API_KEY else 'LOCAL - no authentication, no limits'}")
     print(f"Logs: {LOG_FILE}")
     print(f"===========================\n")
 
     # HTTP server in a background thread - the main thread stays free for
     # the interactive benchmark prompt below
     socketserver.ThreadingTCPServer.allow_reuse_address = True
+    socketserver.ThreadingTCPServer.daemon_threads = True
     httpd = socketserver.ThreadingTCPServer(("", PROXY_PORT), ProxyHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 

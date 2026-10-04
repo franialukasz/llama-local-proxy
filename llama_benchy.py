@@ -29,6 +29,7 @@ with open(os.path.join(base_dir, "config.json"), "r") as f:
 
 BENCHY_CFG = CFG.get("benchy", {})
 PACKAGE = BENCHY_CFG.get("package", "llama-benchy")
+API_KEY = (CFG.get("security", {}).get("api_key") or "").strip() or None
 
 _state = {
     "status": "idle",  # idle | installing | running | done | error
@@ -206,8 +207,10 @@ def _build_command(model, depths, pp, tg, runs, concurrency, tokenizer,
         return None, None
     cmd = list(prefix) + [
         "--base-url", _base_url(),
-        "--model", model,
     ]
+    if API_KEY:
+        cmd += ["--api-key", API_KEY]
+    cmd += ["--model", model]
     if depths:
         cmd += ["--depth"] + [str(d) for d in depths]
     if pp:
@@ -265,8 +268,9 @@ def _do_bench(args):
                          "or run POST /proxy/bench-setup to install it")
         return
 
-    _set_state(command=" ".join(cmd), progress=0.0, message="Starting llama-benchy...",
-               error=None, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    cmd_log = " ".join(c if c != API_KEY else "***" for c in cmd)
+    _set_state(command=cmd_log, progress=0.0, message="Starting llama-benchy...",
+                error=None, started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
     expected = _expected_tests(args.get("depths") or [], args.get("pp") or [],
                                args.get("tg") or [], args.get("concurrency") or [])
@@ -274,7 +278,7 @@ def _do_bench(args):
     t0 = time.time()
     try:
         with open(args["log_file"], "w") as logf:
-            logf.write(f"$ {' '.join(cmd)}\n\ncwd: {cwd}\n\n")
+            logf.write(f"$ {cmd_log}\n\ncwd: {cwd}\n\n")
             logf.flush()
             # PYTHONUNBUFFERED: llama-benchy is Python - without this its stdout
             # is block-buffered on a pipe and progress lines arrive only at the end

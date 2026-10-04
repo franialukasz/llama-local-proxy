@@ -26,6 +26,7 @@ mlartifacts/
 bench_results/
 
 # Logs
+logs/
 *.log
 
 # Local dev-machine provisioning (ansible)

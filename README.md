@@ -26,6 +26,37 @@ commands `llama-proxy` / `llama-bench` (symlinks in `~/.local/bin`).
 
 Default ports: proxy `9999`, llama-server `9998`, MCP `9997`.
 
+## Security
+
+**Access mode** (`security.mode` in `config.json`) - chosen at startup:
+
+- `null` (default) - the proxy asks in the terminal:
+  `[l]ocal (no auth) / [i]nternet (API key + limits)`.
+  Non-interactive start (e.g. systemd) falls back to `local`.
+- `local` - no authentication, no limits. For LAN use only.
+- `internet` - API key + rate limit + body limit. Required once the machine
+  is reachable from outside. If `security.api_key` is empty, a key is
+  generated and saved to `config.json` on the first start.
+
+In `internet` mode:
+
+- **API key** (`security.api_key`) - every request must carry
+  `Authorization: Bearer <key>` (or `X-API-Key: <key>`), else `401`.
+- **Rate limit** (`security.rate_limit_per_minute`) - max requests per minute
+  per client IP, `429` above that. `0` = disabled.
+- **Body limit** (`security.max_body_mb`) - larger request bodies get `413`.
+- **Bindings** - `server.host` should stay `127.0.0.1` (llama-server is only
+  reachable by the proxy on this machine); the MCP server is bound to
+  `127.0.0.1` as well. Only the proxy port (9999) is meant to be reachable
+  from other machines.
+- **MLflow** logs every prompt to `mlflow.db` - keep that file private.
+
+Example:
+
+```bash
+curl -H "Authorization: Bearer <key>" http://192.168.1.50:9999/v1/models
+```
+
 ## Useful endpoints
 
 | Endpoint | Description |

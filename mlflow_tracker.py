@@ -100,7 +100,10 @@ class MLflowTracker:
     def shutdown(self, timeout=5):
         if self._worker is None:
             return
-        self._queue.put(None)
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            logger.warning("MLflow: queue full - shutdown sentinel dropped, pending items will be lost")
         self._worker.join(timeout=timeout)
 
     # --- internal ---

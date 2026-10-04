@@ -66,13 +66,26 @@
     "no_warmup": true,
     "n_parallel": 1,
     "jinja": true,
-    "host": "0.0.0.0"
+    "host": "127.0.0.1",
+    "_comment_host": "llama-server bind address. 127.0.0.1 = only the proxy on this machine can reach it (recommended). 0.0.0.0 = whole network, no auth on llama-server itself"
+  },
+
+  "security": {
+    "_comment": "Access mode and protection of the proxy",
+    "mode": null,
+    "_comment_mode": "Access mode. null = ask at startup (TTY) or 'local' when non-interactive (e.g. systemd). 'local' = no auth, no limits (LAN use). 'internet' = API key + rate limit + body limit (required once the machine is reachable from outside)",
+    "api_key": null,
+    "_comment_api_key": "Used in 'internet' mode. Clients must send 'Authorization: Bearer <key>' (or 'X-API-Key: <key>'). null = a key is generated and saved to config.json on the first 'internet' start. Generate one with: openssl rand -hex 24",
+    "max_body_mb": 10,
+    "_comment_max_body_mb": "'internet' mode: reject request bodies larger than this (413)",
+    "rate_limit_per_minute": 60,
+    "_comment_rate_limit_per_minute": "'internet' mode: max requests per minute per client IP (429 above that). 0 = disabled"
   },
 
   "logs": {
-    "proxy_file": "proxy_debug.log",
-    "server_stderr_file": "llama_server_stderr.log",
-    "_comment": "Relative paths are relative to the directory where the proxy was started"
+    "proxy_file": "logs/proxy_debug.log",
+    "server_stderr_file": "logs/llama_server_stderr.log",
+    "_comment": "Relative paths are relative to the project directory (the logs/ folder is created automatically)"
   },
 
   "mlflow": {

@@ -292,7 +292,7 @@ def _cleanup_old_versions(keep_current_dir):
                and os.path.realpath(os.path.join(home, name)) != os.path.realpath(keep_current_dir):
                 versions.append((os.path.getmtime(os.path.join(home, name)), name))
         versions.sort(reverse=True)
-        for _, name in versions[KEEP_VERSIONS - 1:]:
+        for _, name in versions[KEEP_VERSIONS:]:
             shutil.rmtree(os.path.join(home, name), ignore_errors=True)
     except OSError:
         pass

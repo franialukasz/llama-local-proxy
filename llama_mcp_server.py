@@ -16,7 +16,10 @@ LLAMA_STATUS_URL = f"http://localhost:{PROXY_PORT}/proxy/llama-status"
 LLAMA_UPDATE_URL = f"http://localhost:{PROXY_PORT}/proxy/llama-update"
 LLAMA_UPDATE_STATUS_URL = f"http://localhost:{PROXY_PORT}/proxy/llama-update-status"
 
-mcp = FastMCP("llama-proxy-remote", host="0.0.0.0", port=MCP_PORT)
+API_KEY = (CFG.get("security", {}).get("api_key") or "").strip() or None
+PROXY_HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+
+mcp = FastMCP("llama-proxy-remote", host="127.0.0.1", port=MCP_PORT)
 
 @mcp.tool()
 async def get_opencode_models() -> str:
@@ -26,17 +29,17 @@ async def get_opencode_models() -> str:
     """
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(PROXY_URL)
+            response = await client.get(PROXY_URL, headers=PROXY_HEADERS)
             response.raise_for_status()
             data = response.json()
             models = data.get("data", [])
-            
+
             if not models:
                 return "No models found in the proxy."
-            
+
             # Build the structure expected by opencode
             models_obj = {m["id"]: {"name": m["id"]} for m in models}
-            
+
             return json.dumps(models_obj, indent=2, ensure_ascii=False)
         except Exception as e:
             return f"Error communicating with the proxy: {str(e)}"
@@ -49,12 +52,12 @@ async def get_full_provider_config() -> str:
     """
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(PROXY_URL)
+            response = await client.get(PROXY_URL, headers=PROXY_HEADERS)
             response.raise_for_status()
             data = response.json()
             models = data.get("data", [])
             models_obj = {m["id"]: {"name": m["id"]} for m in models}
-            
+
             full_config = {
                 "llama.cpp": {
                     "npm": "@ai-sdk/openai-compatible",
@@ -80,7 +83,7 @@ async def check_llama_version(force: bool = False) -> str:
     url = LLAMA_STATUS_URL + ("?force=1" if force else "")
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, timeout=60)
+            response = await client.get(url, timeout=60, headers=PROXY_HEADERS)
             response.raise_for_status()
             return json.dumps(response.json(), indent=2, ensure_ascii=False)
         except Exception as e:
@@ -96,12 +99,12 @@ async def update_llama(force: bool = False) -> str:
     async with httpx.AsyncClient() as client:
         try:
             url = LLAMA_UPDATE_URL + ("?force=1" if force else "")
-            response = await client.post(url, timeout=30)
+            response = await client.post(url, timeout=30, headers=PROXY_HEADERS)
             response.raise_for_status()
             state = response.json().get("state", response.json())
             while state.get("status") in ("checking", "downloading", "extracting"):
                 await asyncio.sleep(3)
-                r = await client.get(LLAMA_UPDATE_STATUS_URL, timeout=10)
+                r = await client.get(LLAMA_UPDATE_STATUS_URL, timeout=10, headers=PROXY_HEADERS)
                 r.raise_for_status()
                 state = r.json()
             return json.dumps(state, indent=2, ensure_ascii=False)
