@@ -15,6 +15,7 @@ bin/llama-benchy/
 
 # Local configuration (use example.config.json as a template)
 config.json
+.vscode
 
 # MLflow tracking data
 mlflow.db
@@ -22,8 +23,9 @@ mlflow.db-journal
 mlruns/
 mlartifacts/
 
-# Benchmark results and logs
+# Benchmark results, logs, and the local probe harnesses that produced them
 bench_results/
+probes/
 
 # Logs
 logs/

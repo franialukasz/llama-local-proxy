@@ -5,6 +5,7 @@ import socketserver
 import subprocess
 import json
 import os
+import shutil
 import time
 import signal
 import sys
@@ -58,6 +59,30 @@ SAMPLING = CFG["sampling"]
 SPEC = CFG["speculation"]
 SERVER_OPTS = CFG["server"]
 
+# --- STRATA (second backend: the 125B MoE runner) ---
+STRATA_CFG = CFG.get("strata", {})
+STRATA_ENABLED = bool(STRATA_CFG.get("enabled", False))
+STRATA_PATH = STRATA_CFG.get("path", "")
+STRATA_MODEL = STRATA_CFG.get("model", "")
+STRATA_MODEL_ID = STRATA_CFG.get("model_id", "qwen3.8-flash-next")
+STRATA_PORT = int(STRATA_CFG.get("port", 8080))
+STRATA_READY_TIMEOUT = int(STRATA_CFG.get("ready_timeout_s", 900))
+STRATA_STOP_TIMEOUT = int(STRATA_CFG.get("stop_timeout_s", 60))
+STRATA_LOG_FILE = os.path.join(LOG_DIR, "strata.log")
+# The engine's own config file (run-<model>.sh reads it). config.json is the source of truth for
+# the engine's command line: strata.engine_args + strata.context are written into it before start.
+STRATA_CONFIG_FILE = STRATA_CFG.get("config") or (
+    os.path.join(STRATA_PATH, f"strata-{STRATA_MODEL.lower()}.json") if STRATA_PATH else "")
+STRATA_ENGINE_ARGS = STRATA_CFG.get("engine_args") or []
+STRATA_CONTEXT = STRATA_CFG.get("context") or {}
+STRATA_SERVE = STRATA_CFG.get("serve") or {}
+# Both Strata logs (the engine's own and the proxy's copy of its stdout) are appended to forever.
+# These two numbers say how much of the past to keep when the engine is about to start.
+STRATA_LOG_KEEP_LAUNCHES = int(STRATA_CFG.get("log_keep_launches", 3))
+STRATA_LOG_KEEP_DAYS = int(STRATA_CFG.get("log_keep_days", 7))
+STRATA_START_MARK = re.compile(r"^===== (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) Strata start =====")
+STRATA_ENGINE_START_MARK = re.compile(r"^\[strata\] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) engine started:")
+
 # --- SECURITY ---
 # Access mode: "local" = no auth/limits, "internet" = API key + limits.
 # Picked at startup (security.mode in config.json or an interactive prompt)
@@ -86,6 +111,9 @@ CAPTURE_LIMIT = 2 * 1024 * 1024  # max bytes of the response kept for logging
 # --- STATE ---
 current_model_path = None
 server_process = None
+strata_process = None
+strata_log_file = None
+backend = "llama"  # "llama" (llama.cpp) or "strata" - picked at startup
 mcp_process = None
 mcp_log_file = None
 mlflow_server_process = None
@@ -184,6 +212,24 @@ def _pick_security_mode():
         return "local" if ans in ("l", "local") else "internet"
     logger.warning("security.mode not set in config.json and no TTY - defaulting to 'local' (no auth)!")
     return "local"
+
+def _pick_backend():
+    """'llama' (llama.cpp via llama-server) or 'strata' (the 125B MoE runner).
+    strata.backend in config.json wins; else an interactive prompt (TTY);
+    else 'llama' (non-interactive start, e.g. systemd)."""
+    if not STRATA_ENABLED:
+        return "llama"
+    forced = str(STRATA_CFG.get("backend") or "").strip().lower()
+    if forced in ("llama", "strata"):
+        return forced
+    if sys.stdin.isatty():
+        try:
+            ans = input("[backend] Which backend? [l]lama.cpp (llama-proxy) / [s]trata (Qwen 125B MoE) [l]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "l"
+        return "strata" if ans in ("s", "strata") else "llama"
+    logger.warning("strata is enabled but strata.backend is not set in config.json and there is no TTY - defaulting to 'llama'")
+    return "llama"
 
 def configure_security(mode):
     """Applies the access mode: 'local' = no auth/limits, 'internet' = API key + limits."""
@@ -490,6 +536,210 @@ def stop_llama_server():
         server_process = None
     current_model_path = None
 
+def _log_tail(path, n=40):
+    """Last n lines of a log file (for error reporting)."""
+    try:
+        with open(path, "r", errors="replace") as f:
+            return "".join(f.readlines()[-n:])
+    except OSError:
+        return ""
+
+def _strata_engine_log():
+    """The engine's own log file (the one with the per-request "prompt ... tokens" lines).
+    It is the "log" key of the engine config; the conventional name is the fallback."""
+    try:
+        with open(STRATA_CONFIG_FILE, "r") as f:
+            path = json.load(f).get("log")
+        if path:
+            return path
+    except (OSError, ValueError):
+        pass
+    return os.path.join(STRATA_PATH, f"strata-{STRATA_MODEL.lower()}.log")
+
+def _trim_launch_log(path, marker_re, keep_launches, keep_days, label):
+    """Drops the oldest launches from a log the engine keeps appending to.
+
+    keep_launches: how many marker sections (launches) to keep.
+    keep_days: also drop anything older than this, even inside a kept launch.
+    A trim must never block a start, so every problem is only a warning."""
+    try:
+        if not path or not os.path.exists(path):
+            return
+        with open(path, "r", errors="replace") as f:
+            lines = f.readlines()
+        marks = []
+        for i, line in enumerate(lines):
+            m = marker_re.match(line)
+            if m:
+                marks.append((i, time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))))
+        if len(marks) <= 1:
+            return  # one launch in there: nothing to cut
+        cut = marks[max(0, len(marks) - max(1, keep_launches))][0]
+        if keep_days:
+            cutoff = time.time() - keep_days * 86400
+            fresh = [i for i, ts in marks if ts >= cutoff]
+            cut = max(cut, fresh[0] if fresh else len(lines))
+        if cut <= 0:
+            return
+        tmp = path + ".trim"
+        with open(tmp, "w") as f:
+            f.writelines(lines[cut:])
+        os.replace(tmp, path)
+        kept = len([i for i, _ in marks if i >= cut])
+        logger.info(f"{label}: dropped {cut} of {len(lines)} lines, kept {kept} launch "
+                    f"section(s), {os.path.getsize(path) // 1024} KiB left")
+    except Exception as e:
+        logger.warning(f"{label}: log trim skipped ({e})")
+
+def _strata_live():
+    """What the running engine actually says about itself (a few fields of its /metrics) and whether
+    that matches strata.context from config.json. None when the engine is not answering.
+    config.json is what the next start will use; this is what is live right now - the two differ
+    until the engine is restarted, and that is worth seeing instead of guessing."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{STRATA_PORT}/metrics", timeout=2) as resp:
+            eng = json.loads(resp.read().decode()).get("engine") or {}
+    except Exception:
+        return None
+    live = {k: eng.get(k) for k in ("max_context", "kv", "kv_resident", "expert_slots", "prefill_cap")}
+    differs = {}
+    for key in ("max_context", "kv"):
+        want = STRATA_CONTEXT.get(key)
+        if want is not None and live.get(key) != want:
+            differs[key] = {"config": want, "live": live.get(key)}
+    want_res = int(STRATA_CONTEXT.get("kv_resident") or 0)
+    if int(live.get("kv_resident") or 0) != want_res:
+        differs["kv_resident"] = {"config": want_res, "live": live.get("kv_resident")}
+    return {"engine": live, "matches_config": not differs, "differs": differs}
+
+def _strata_engine_args():
+    """The engine's command line from config.json: engine_args plus the context block
+    (max_context / kv / kv_resident / kv_grow), so raising the context is one number here."""
+    args = list(STRATA_ENGINE_ARGS)
+    ctx = STRATA_CONTEXT
+    if ctx.get("max_context"):
+        args += ["--max-context", str(int(ctx["max_context"]))]
+    if ctx.get("kv"):
+        args += ["--kv", str(ctx["kv"])]
+    if int(ctx.get("kv_resident") or 0) > 0:
+        args += ["--kv-resident", str(int(ctx["kv_resident"]))]
+    if ctx.get("kv_grow"):
+        args.append("--kv-grow")
+    return args
+
+def sync_strata_config():
+    """Writes the engine args from config.json into Strata's config file (the one run-<model>.sh uses).
+    Idempotent: it writes only when something differs, and keeps the previous file as <config>.bak."""
+    if not STRATA_CONFIG_FILE or not STRATA_ENGINE_ARGS:
+        return
+    try:
+        with open(STRATA_CONFIG_FILE, "r") as f:
+            cfg = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning(f"Strata config {STRATA_CONFIG_FILE} unreadable - keeping it as it is: {e}")
+        return
+    args = _strata_engine_args()
+    wanted = dict(cfg)
+    wanted["args"] = args
+    for key, value in STRATA_SERVE.items():
+        wanted[key] = value
+    if wanted == cfg:
+        return
+    try:
+        shutil.copy2(STRATA_CONFIG_FILE, STRATA_CONFIG_FILE + ".bak")
+        with open(STRATA_CONFIG_FILE, "w") as f:
+            json.dump(wanted, f, indent=1)
+            f.write("\n")
+        logger.info(f"Strata engine args synced from config.json into {STRATA_CONFIG_FILE} "
+                    f"(previous kept as {STRATA_CONFIG_FILE}.bak): {' '.join(args)}")
+    except OSError as e:
+        logger.warning(f"Cannot write the Strata config {STRATA_CONFIG_FILE}: {e}")
+
+def start_strata():
+    """Starts Strata (run-<model>.sh) and waits until the model is loaded."""
+    global strata_process, strata_log_file
+
+    # llama-server and Strata cannot share this machine (RAM + VRAM) - free it first
+    if server_process is not None and server_process.poll() is None:
+        logger.info("Stopping llama-server first (Strata needs its RAM and VRAM)")
+        stop_llama_server()
+    if _is_port_in_use(SERVER_PORT, SERVER_OPTS.get("host", "127.0.0.1")):
+        logger.info("A stale llama-server holds the RAM and the GPU - cleaning up port " + str(SERVER_PORT))
+        _ensure_port_free(SERVER_PORT, SERVER_OPTS.get("host", "127.0.0.1"))
+
+    if strata_process is None or strata_process.poll() is not None:
+        if not _ensure_port_free(STRATA_PORT):
+            logger.error(f"Cannot start Strata because port {STRATA_PORT} is still occupied by another process.")
+            return False
+
+    run_script = os.path.join(STRATA_PATH, f"run-{STRATA_MODEL.lower()}.sh")
+    if not os.path.exists(run_script):
+        logger.error(f"Strata run script not found: {run_script}")
+        logger.error(f"Strata is not set up yet - run: cd {STRATA_PATH} && ./setup.sh --setup --model {STRATA_MODEL} --gguf-dir <GGUF folder> --yes")
+        return False
+
+    sync_strata_config()
+    _trim_launch_log(STRATA_LOG_FILE, STRATA_START_MARK,
+                     STRATA_LOG_KEEP_LAUNCHES, STRATA_LOG_KEEP_DAYS, "Strata log")
+    _trim_launch_log(_strata_engine_log(), STRATA_ENGINE_START_MARK,
+                     STRATA_LOG_KEEP_LAUNCHES, STRATA_LOG_KEEP_DAYS, "Strata engine log")
+
+    logger.info(f"Starting Strata: {run_script}")
+    strata_log_file = open(STRATA_LOG_FILE, "a")
+    strata_log_file.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} Strata start =====\n")
+    strata_log_file.flush()
+    strata_process = subprocess.Popen(
+        ["sh", run_script], preexec_fn=os.setsid,
+        stdout=strata_log_file, stderr=subprocess.STDOUT
+    )
+
+    logger.info(f"Waiting for Strata to load the model (timeout: {STRATA_READY_TIMEOUT}s)...")
+    deadline = time.time() + STRATA_READY_TIMEOUT
+    waited = 0
+    while time.time() < deadline:
+        if strata_process.poll() is not None:
+            logger.error(f"Strata exited early (code {strata_process.poll()}) - last lines of {STRATA_LOG_FILE}:\n{_log_tail(STRATA_LOG_FILE)}")
+            strata_process = None
+            return False
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{STRATA_PORT}/health", timeout=2) as resp:
+                data = json.loads(resp.read().decode())
+                if data.get("loaded"):
+                    logger.info(f"Strata ready! (context: {data.get('max_context')}, vision: {data.get('images')})")
+                    return True
+        except Exception:
+            pass
+        waited += 2
+        if waited % 30 == 0:
+            logger.info(f"Still waiting for Strata... ({waited}s)")
+        time.sleep(2)
+    logger.error(f"Strata was not ready in {STRATA_READY_TIMEOUT}s - killing it. Last lines:\n{_log_tail(STRATA_LOG_FILE)}")
+    stop_strata()
+    return False
+
+def stop_strata():
+    """Stops Strata. SIGTERM takes a while: the engine releases page-locked RAM (tens of GB)."""
+    global strata_process
+    if strata_process:
+        proc = strata_process
+        if proc.poll() is None:
+            logger.info("Stopping Strata...")
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=STRATA_STOP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                logger.warning(f"Strata did not stop within {STRATA_STOP_TIMEOUT}s - forcing it (SIGKILL)")
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    proc.wait(timeout=5)
+                except Exception as e:
+                    logger.error(f"Error while stopping Strata: {e}")
+            except Exception as e:
+                logger.error(f"Error while stopping Strata: {e}")
+        else:
+            logger.info(f"Strata already exited (code {proc.returncode})")
+        strata_process = None
+
 def _tracking_reachable(uri):
     try:
         urllib.request.urlopen(uri, timeout=2)
@@ -574,10 +824,53 @@ def resolve_model_path(model_name):
             return path
     return None
 
+def _is_strata_model(model_name):
+    """True when the requested model name refers to the Strata model."""
+    if not STRATA_ENABLED or not model_name:
+        return False
+    name = str(model_name).strip().lower()
+    mid = STRATA_MODEL_ID.lower()
+    return name == mid or mid in name
+
 def ensure_server(target_path):
-    """Makes sure the server is running with the right model.
+    """Makes sure the right backend is running with the right model.
+    target_path: None (keep the current one), a llama.cpp model path, or "strata".
     Call with the lock held and the turn taken (nobody is generating)."""
-    global current_model_path, server_process
+    global current_model_path, server_process, backend
+
+    # --- Backend switch: llama.cpp -> Strata ---
+    if target_path == "strata" and backend != "strata":
+        logger.info("Switching backend: llama.cpp -> Strata (stopping llama-server, loading the 125B model - this takes a few minutes)")
+        prev_model = current_model_path
+        stop_llama_server()
+        backend = "strata"
+        if not start_strata():
+            logger.error("Strata failed to start - switching back to llama.cpp")
+            backend = "llama"
+            if prev_model:
+                start_llama_server(prev_model)
+            return False, "Failed to start Strata (switched back to llama.cpp)"
+        return True, None
+
+    # --- Backend switch: Strata -> llama.cpp ---
+    if target_path is not None and target_path != "strata" and backend == "strata":
+        logger.info(f"Switching backend: Strata -> llama.cpp ({os.path.basename(target_path)}) - stopping Strata first (RAM release can take up to {STRATA_STOP_TIMEOUT}s)")
+        stop_strata()
+        backend = "llama"
+        if not start_llama_server(target_path):
+            logger.error("llama-server failed to start - switching back to Strata")
+            backend = "strata"
+            start_strata()
+            return False, "Failed to start llama-server (switched back to Strata)"
+        return True, None
+
+    if backend == "strata":
+        # One model, no switching - just make sure Strata is alive
+        if strata_process is None or strata_process.poll() is not None:
+            logger.warning("Strata is not running - starting it")
+            if not start_strata():
+                return False, "Failed to start Strata"
+        return True, None
 
     # Did the server die in the meantime?
     if server_process is not None and server_process.poll() is not None:
@@ -651,9 +944,10 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         return True
 
     def handle_forward(self, method, body=None):
-        """Forwards the request to llama-server.
+        """Forwards the request to the backend (llama-server or Strata).
         Returns a dict with the status and the response body (for mlflow logging)."""
-        url = f"http://localhost:{SERVER_PORT}{self.path}"
+        backend_port = STRATA_PORT if backend == "strata" else SERVER_PORT
+        url = f"http://localhost:{backend_port}{self.path}"
         logger.info(f"[{method}] {self.path} -> {url}")
 
         req = urllib.request.Request(url, data=body, method=method)
@@ -686,10 +980,16 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         self.send_header(key, value)
                 self.end_headers()
 
-                # Stream the response chunk by chunk
+                # Stream the response chunk by chunk.
+                # urllib's addinfourl.read(8192) waits for the whole body, which makes
+                # SSE arrive in bursts (measured on a 40-delta stream: 1 read, 1612 ms
+                # gap). The http.client.HTTPResponse behind it has read1(), which hands
+                # over whatever the socket already has (same stream: 40 reads, max 40 ms).
+                fp = getattr(response, "fp", None)
+                reader = getattr(response, "read1", None) or getattr(fp, "read1", None) or response.read
                 try:
                     while True:
-                        chunk = response.read(8192)
+                        chunk = reader(8192)
                         if not chunk:
                             break
                         self.wfile.write(chunk)
@@ -795,13 +1095,21 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         # Proxy status: current model + queue
         if self.path == "/proxy/status":
             with lock:
+                proc = strata_process if backend == "strata" else server_process
+                on_strata = backend == "strata"
                 status = {
-                    "current_model": os.path.basename(current_model_path) if current_model_path else None,
-                    "server_alive": bool(server_process is not None and server_process.poll() is None),
+                    "backend": backend,
+                    "current_model": STRATA_MODEL_ID if backend == "strata" else (os.path.basename(current_model_path) if current_model_path else None),
+                    "server_alive": bool(proc is not None and proc.poll() is None),
                     "in_flight": 1 if turn.active() else 0,
                     "queued": turn.queued(),
                     "mlflow": TRACKER.status(),
+                    "strata_context": STRATA_CONTEXT if backend == "strata" else None,
+                    "strata_args": _strata_engine_args() if backend == "strata" else None,
                 }
+            if on_strata:
+                # outside the lock: a status request must not hold the queue behind a network call
+                status["strata_live"] = _strata_live()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
@@ -809,7 +1117,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # Override /v1/models - return ALL models from disk, not just loaded one
+        # (Strata mode: forward - Strata lists its own model)
         if self.path == "/v1/models":
+            if backend == "strata":
+                self.handle_forward('GET')
+                return
             models = get_models_map()
             seen = set()
             unique_models = []
@@ -828,6 +1140,13 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         "created": int(time.time()),
                         "owned_by": "local",
                     })
+            if STRATA_ENABLED and STRATA_MODEL_ID not in seen:
+                unique_models.append({
+                    "id": STRATA_MODEL_ID,
+                    "object": "model",
+                    "created": int(time.time()),
+                    "owned_by": "local-strata",
+                })
             response = {
                 "object": "list",
                 "data": unique_models,
@@ -935,7 +1254,16 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             logger.warning(f"JSON parse error: {e}")
 
-        target_path = resolve_model_path(model_name)
+        if backend == "strata":
+            if model_name is None or _is_strata_model(model_name):
+                target_path = None  # Strata stays
+            else:
+                target_path = resolve_model_path(model_name)
+                if target_path is None:
+                    self.send_json_error(404, f"Unknown model: {model_name} (not a llama.cpp model on disk, and not the Strata model '{STRATA_MODEL_ID}')")
+                    return
+        else:
+            target_path = "strata" if _is_strata_model(model_name) else resolve_model_path(model_name)
         desc = f"POST {self.path} [model: {model_name}, IP: {self.client_address[0]}]"
 
         # --- QUEUING: one request at a time; model switch only between requests ---
@@ -977,6 +1305,7 @@ def signal_handler(sig, frame):
     llama_benchy.stop()
     TRACKER.shutdown()
     stop_mlflow_server()
+    stop_strata()
     stop_llama_server()
     print("[Proxy] Stopped. Press ENTER to exit...")
     try:
@@ -987,9 +1316,13 @@ def signal_handler(sig, frame):
 
 def run_proxy():
     import sys
-    global mcp_process
+    global mcp_process, backend
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
+
+    # Backend: llama.cpp (llama-server) or Strata (125B MoE)
+    backend = _pick_backend()
+    logger.info(f"Backend: {backend}")
 
     # Access mode (before the MCP server starts, so it can read a freshly
     # generated key from config.json)
@@ -1015,55 +1348,73 @@ def run_proxy():
     # Auto-start MLflow tracking server
     start_mlflow_server()
 
-    # llama.cpp version check at startup: one query to GitHub,
-    # optionally an interactive prompt whether to fetch the new version (before starting the server)
-    try:
-        chk = llama_updater.startup_check()
-        if not chk.get("checked"):
-            logger.info(f"llama.cpp: version check failed ({chk.get('error')})")
-        elif chk.get("updated"):
-            logger.info(f"llama.cpp: updated to {chk['state'].get('to_version')}")
-        elif chk.get("declined"):
-            logger.info(f"llama.cpp: version {chk['info']['latest']} available - user declined the update")
-        elif chk.get("skipped"):
-            logger.info(f"llama.cpp: version {chk['info'].get('latest')} available "
-                        f"- no prompt ({chk['skipped']})")
+    if backend == "llama":
+        # llama.cpp version check at startup: one query to GitHub,
+        # optionally an interactive prompt whether to fetch the new version (before starting the server)
+        try:
+            chk = llama_updater.startup_check()
+            if not chk.get("checked"):
+                logger.info(f"llama.cpp: version check failed ({chk.get('error')})")
+            elif chk.get("updated"):
+                logger.info(f"llama.cpp: updated to {chk['state'].get('to_version')}")
+            elif chk.get("declined"):
+                logger.info(f"llama.cpp: version {chk['info']['latest']} available - user declined the update")
+            elif chk.get("skipped"):
+                logger.info(f"llama.cpp: version {chk['info'].get('latest')} available "
+                            f"- no prompt ({chk['skipped']})")
+            else:
+                logger.info(f"llama.cpp up to date: {chk['info']['installed']}")
+        except Exception as e:
+            logger.info(f"llama.cpp: startup check failed: {e}")
+
+        # Load default model on startup
+        models = get_models_map()
+        default_path = None
+        if DEFAULT_MODEL in models:
+            default_path = models[DEFAULT_MODEL]
         else:
-            logger.info(f"llama.cpp up to date: {chk['info']['installed']}")
-    except Exception as e:
-        logger.info(f"llama.cpp: startup check failed: {e}")
+            for name, path in models.items():
+                if DEFAULT_MODEL in name:
+                    default_path = path
+                    break
 
-    # Load default model on startup
-    models = get_models_map()
-    default_path = None
-    if DEFAULT_MODEL in models:
-        default_path = models[DEFAULT_MODEL]
+        if default_path:
+            logger.info(f"Loading default model: {DEFAULT_MODEL}")
+            if not start_llama_server(default_path):
+                logger.error("Failed to load the default model")
+        else:
+            logger.warning(f"Default model not found: {DEFAULT_MODEL}")
+
+        llama_bin, _ = llama_updater.resolve_llama_server()
+        llama_ver, _, llama_bt = llama_updater.get_installed_version()
+        local_ip = get_local_ip()
+        print(f"=== Llama Dynamic Proxy ===")
+        print(f"Local IP:    {local_ip}")
+        print(f"Proxy:       http://{local_ip}:{PROXY_PORT}")
+        print(f"Target Port: {SERVER_PORT}")
+        print(f"llama.cpp:   {llama_ver or '?'} ({llama_bt}) -> {llama_bin}")
+        print(f"Default Model: {DEFAULT_MODEL}")
+        if STRATA_ENABLED:
+            print(f"Strata:      {STRATA_MODEL_ID} (auto-switches on request)")
+        print(f"MLflow:      {TRACKER.status()} ({TRACKER.tracking_uri})")
+        print(f"Access:      {'INTERNET - API key required' if API_KEY else 'LOCAL - no authentication, no limits'}")
+        print(f"Logs: {LOG_FILE}")
+        print(f"===========================\n")
     else:
-        for name, path in models.items():
-            if DEFAULT_MODEL in name:
-                default_path = path
-                break
-
-    if default_path:
-        logger.info(f"Loading default model: {DEFAULT_MODEL}")
-        if not start_llama_server(default_path):
-            logger.error("Failed to load the default model")
-    else:
-        logger.warning(f"Default model not found: {DEFAULT_MODEL}")
-
-    llama_bin, _ = llama_updater.resolve_llama_server()
-    llama_ver, _, llama_bt = llama_updater.get_installed_version()
-    local_ip = get_local_ip()
-    print(f"=== Llama Dynamic Proxy ===")
-    print(f"Local IP:    {local_ip}")
-    print(f"Proxy:       http://{local_ip}:{PROXY_PORT}")
-    print(f"Target Port: {SERVER_PORT}")
-    print(f"llama.cpp:   {llama_ver or '?'} ({llama_bt}) -> {llama_bin}")
-    print(f"Default Model: {DEFAULT_MODEL}")
-    print(f"MLflow:      {TRACKER.status()} ({TRACKER.tracking_uri})")
-    print(f"Access:      {'INTERNET - API key required' if API_KEY else 'LOCAL - no authentication, no limits'}")
-    print(f"Logs: {LOG_FILE}")
-    print(f"===========================\n")
+        # Strata: start the 125B MoE runner (the model loads in 30-90 s)
+        if not start_strata():
+            logger.error("Failed to start Strata")
+        local_ip = get_local_ip()
+        print(f"=== Llama Dynamic Proxy (Strata) ===")
+        print(f"Local IP:    {local_ip}")
+        print(f"Proxy:       http://{local_ip}:{PROXY_PORT}")
+        print(f"Target Port: {STRATA_PORT}")
+        print(f"Backend:     Strata {STRATA_MODEL} (Qwen3.8-Flash-Next 125B MoE)")
+        print(f"llama.cpp:   {DEFAULT_MODEL} (auto-switches on request)")
+        print(f"MLflow:      {TRACKER.status()} ({TRACKER.tracking_uri})")
+        print(f"Access:      {'INTERNET - API key required' if API_KEY else 'LOCAL - no authentication, no limits'}")
+        print(f"Logs: {LOG_FILE} / {STRATA_LOG_FILE}")
+        print(f"====================================\n")
 
     # HTTP server in a background thread - the main thread stays free for
     # the interactive benchmark prompt below
@@ -1072,8 +1423,8 @@ def run_proxy():
     httpd = socketserver.ThreadingTCPServer(("", PROXY_PORT), ProxyHandler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-    # Optional benchmark right after startup (TTY only, benchy.prompt_at_startup)
-    if sys.stdin.isatty() and CFG.get("benchy", {}).get("prompt_at_startup", True):
+    # Optional benchmark right after startup (TTY only, benchy.prompt_at_startup, llama.cpp only)
+    if backend == "llama" and sys.stdin.isatty() and CFG.get("benchy", {}).get("prompt_at_startup", True):
         try:
             ans = input("[bench] Run a benchmark now? [y/N] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -1097,6 +1448,7 @@ def run_proxy():
                 pass
         TRACKER.shutdown()
         stop_mlflow_server()
+        stop_strata()
         stop_llama_server()
 
 if __name__ == "__main__":

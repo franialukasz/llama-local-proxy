@@ -124,5 +124,39 @@
     "default_tg": [32],
     "default_runs": 3,
     "default_concurrency": [1]
+  },
+
+  "strata": {
+    "_comment": "Second backend: the Strata MoE runner. Started on demand when a request asks for the Strata model; llama-server is stopped first because the two cannot share the RAM and the GPU.",
+    "enabled": false,
+    "path": "/home/lukasz/Strata",
+    "_comment_path": "Strata installation (the engine, run-<model>.sh, docs)",
+    "model": "IQ3_XXS",
+    "_comment_model": "Strata model tag: the launch script is <path>/run-<model lowercased>.sh",
+    "model_id": "qwen3.8-flash-next",
+    "_comment_model_id": "The model name clients send to reach Strata",
+    "port": 8080,
+    "ready_timeout_s": 900,
+    "_comment_ready_timeout_s": "How long to wait for the model to load before the start is called a failure",
+    "stop_timeout_s": 60,
+    "config": "/home/lukasz/Strata/strata-iq3_xxs.json",
+    "_comment_config": "The engine's own config file (run-<model>.sh reads it). Before every start the proxy writes engine_args + context into its 'args' and the 'serve' keys into it, so config.json stays the single source of truth. The previous file is kept as <config>.bak.",
+    "engine_args": [],
+    "_comment_engine_args": "The engine command line without --serve (--serve is added by the run script). [] = leave the engine's own file alone. The context flags below are appended to this list.",
+    "context": {
+      "max_context": 131072,
+      "kv": "k8v4",
+      "kv_resident": 0,
+      "kv_grow": true,
+      "_comment": "max_context -> --max-context. kv -> --kv (int8 | q4_0 | k8v4: keys 8-bit, values rotated 4-bit, 23% less KV memory). kv_resident > 0 -> --kv-resident N (keeps N cells of each layer in VRAM and the rest of the K/V in pinned RAM, N >= 20480; cannot be combined with kv_grow). kv_grow -> --kv-grow (the KV starts small, grows in VRAM and borrows expert slots when it has to)"
+    },
+    "serve": {
+      "fit_max_tokens": true,
+      "_comment_fit_max_tokens": "Cut the request to the room that is left instead of answering 400 when max_tokens does not fit the context"
+    },
+    "log_keep_launches": 3,
+    "_comment_log_keep_launches": "How many launch sections of the Strata logs (the engine's own and the proxy's copy of its stdout) to keep when the engine starts. 0 = always keep the last launch only",
+    "log_keep_days": 7,
+    "_comment_log_keep_days": "Also drop lines older than this many days, even inside a kept launch. 0 = no time limit"
   }
 }
