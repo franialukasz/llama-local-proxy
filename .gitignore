@@ -15,6 +15,10 @@ bin/llama-benchy/
 
 # Local configuration (use example.config.json as a template)
 config.json
+config.json.bak
+config.json.bak-*
+*.py.bak
+*.py.bak-*
 .vscode
 
 # MLflow tracking data
@@ -23,13 +27,21 @@ mlflow.db-journal
 mlruns/
 mlartifacts/
 
-# Benchmark results, logs, and the local probe harnesses that produced them
-bench_results/
+# Benchmark results, logs, and the local probe harnesses that produced them.
+# The written records are the exception: they are the reasoning behind a
+# configuration, and a configuration without its measurements is folklore.
+bench_results/*
+!bench_results/SPEED_QUEUE_*.md
+!bench_results/OPTIMIZATION_BACKLOG_*.md
 probes/
 
 # Logs
 logs/
 *.log
+logs/*.home-*
+
+# pytest
+.pytest_cache/
 
 # Local dev-machine provisioning (ansible)
 provisioning/
