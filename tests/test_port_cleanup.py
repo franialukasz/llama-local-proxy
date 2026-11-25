@@ -1,15 +1,19 @@
+import logging
 import signal
 import socket
 import subprocess
 import sys
 import time
 
-from llama_proxy import (
-    _ensure_port_free,
-    _is_port_in_use,
-    _port_socket_states,
-    _signal_pid,
+from runners.net import (
+    ensure_port_free,
+    is_port_in_use,
+    port_socket_states,
+    signal_pid,
 )
+
+# ensure_port_free logs what it does; a quiet logger keeps the test output clean.
+logger = logging.getLogger("test_port_cleanup")
 
 
 def _free_port():
@@ -54,7 +58,7 @@ def test_is_port_in_use_detects_listener():
     port = _free_port()
     proc = _start_listener(port)
     try:
-        assert _is_port_in_use(port) is True
+        assert is_port_in_use(port) is True
     finally:
         _stop(proc)
 
@@ -64,9 +68,9 @@ def test_port_states_detects_listen():
     proc = _start_listener(port)
     try:
         deadline = time.time() + 5  # interpreter startup takes a moment
-        while time.time() < deadline and _port_socket_states(port).get("0A", 0) == 0:
+        while time.time() < deadline and port_socket_states(port).get("0A", 0) == 0:
             time.sleep(0.1)
-        assert _port_socket_states(port).get("0A", 0) >= 1
+        assert port_socket_states(port).get("0A", 0) >= 1
     finally:
         _stop(proc)
 
@@ -74,33 +78,33 @@ def test_port_states_detects_listen():
 def test_port_states_detects_time_wait():
     port = _free_port()
     _make_time_wait(port)
-    assert _port_socket_states(port).get("06", 0) >= 1
+    assert port_socket_states(port).get("06", 0) >= 1
 
 
 def test_ensure_port_free_reports_stuck_time_wait():
     # TIME_WAIT cannot be killed - with a short timeout the function must give up
     port = _free_port()
     _make_time_wait(port)
-    assert _ensure_port_free(port, time_wait_timeout=1) is False
+    assert ensure_port_free(port, logger, time_wait_timeout=1) is False
 
 
 def test_ensure_port_free_kills_listener():
     port = _free_port()
     proc = _start_listener(port)
     try:
-        assert _is_port_in_use(port) is True
-        assert _ensure_port_free(port) is True
-        assert _is_port_in_use(port) is False
+        assert is_port_in_use(port) is True
+        assert ensure_port_free(port, logger) is True
+        assert is_port_in_use(port) is False
     finally:
         _stop(proc)
 
 
 def test_signal_pid_only_kills_the_target():
-    # The child shares our process group - _signal_pid must kill only it,
+    # The child shares our process group - signal_pid must kill only it,
     # never the whole group (the old killpg version killed the test run itself).
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        _signal_pid(proc.pid, signal.SIGTERM)
+        signal_pid(proc.pid, signal.SIGTERM)
         proc.wait(timeout=5)
         assert proc.returncode != 0
     finally:

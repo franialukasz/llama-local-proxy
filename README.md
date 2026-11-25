@@ -61,15 +61,48 @@ curl -H "Authorization: Bearer <key>" http://192.168.1.50:9999/v1/models
 
 | Endpoint | Description |
 |---|---|
-| `GET /proxy/status` | current model, server state, queue |
-| `GET /proxy/llama-status?force=1` | installed vs latest llama.cpp |
-| `POST /proxy/llama-update?force=1` | update llama.cpp |
+| `GET /proxy/status` | active backend, current model, server state, queue |
+| `GET /proxy/engine-status?engine=llama\|strata&force=1` | installed vs latest for an engine (default: active) |
+| `POST /proxy/engine-update?engine=llama\|strata&force=1` | update an engine (llama.cpp downloads; Strata runs its update command in the background) |
+| `GET /proxy/engine-update-status?engine=llama\|strata` | progress of the current/last engine update |
+| `GET /proxy/llama-status?force=1` | llama.cpp alias of `engine-status?engine=llama` |
+| `POST /proxy/llama-update?force=1` | llama.cpp alias of `engine-update?engine=llama` |
 | `GET /proxy/bench-models` | models available for benchmarking |
 | `POST /proxy/bench?model=<name>` | run a llama-benchy benchmark (auto-installs benchy on first use) |
 | `POST /proxy/bench-setup` | pre-install llama-benchy |
 | `GET /proxy/bench-status` | progress of the current/last benchmark |
 | `GET /proxy/bench-result` | last saved result (JSON) |
 | `GET /global/health` | health check |
+
+## Engines (runners)
+
+Local LLM backends are pluggable "runners" behind a single interface, so the proxy
+never hard-codes an engine (dependency injection). `runners.build_runners()` reads
+`config.json` and returns a registry `{id: EngineRunner}`; `llama` is always present
+and `strata` only when `strata.enabled`.
+
+- `runners/base.py` - the `EngineRunner` interface (start/stop/is_alive/status plus
+  update management) and version helpers.
+- `runners/llama_cpp.py` - `LlamaCppRunner` + `LlamaCppUpdater` (GitHub releases,
+  the former `llama_updater.py`).
+- `runners/strata.py` - `StrataRunner` + `StrataUpdater`. Strata is a git clone whose
+  engine is built locally, so the updater **checks** for a newer version and reports it.
+  Strata versions the app (git tag, 0.2.x) and the built engine (`engine/BUILD.json`,
+  0.1.x) on separate tracks, so the check is two-fold: the installed git tag vs the newest
+  GitHub release, and the installed engine vs `MIN_ENGINE` in `setup.py`. When
+  `strata.update_prompt` is on and a terminal is attached, it offers to run the whole update
+  and only acts after an explicit "yes"; without a terminal it stays a report. The update
+  first repairs the venv's build tools (cmake/ninja) when they are broken, then runs the
+  repo's update command (git pull + rebuild), so accepting it is one automatic step. It never
+  rebuilds on its own. The runner auto-detects the install layout: on the v0.2.16+ layout the
+  app (run script, engine config, engine) lives in `<path>/terminal` and the update command
+  is `setup.sh --update`; on older clones they are at `<path>` and the command is `./update.sh`.
+- `runners/net.py` - shared port/process helpers.
+
+Adding a backend means adding a runner module and a config block - the proxy code
+does not change. Cross-engine switching (stopping one before starting the other)
+lives in the proxy's `BackendManager`.
+
 
 ## Benchmarking
 
@@ -97,8 +130,9 @@ book_url, latency_mode, exact_tg, no_cache, no_warmup, skip_coherence`
 
 ## Files
 
-- `llama_proxy.py` - main proxy
-- `llama_updater.py` - llama.cpp updater
+- `llama_proxy.py` - main proxy (HTTP, queue, security, backend switching via `BackendManager`)
+- `runners/` - pluggable engine runners: `base.py` (interface), `llama_cpp.py`, `strata.py`, `net.py`
+- `llama_updater.py` - llama.cpp updater CLI (thin wrapper over `runners.llama_cpp`)
 - `llama_mcp_server.py` - MCP server
 - `llama_benchy.py` - llama-benchy integration (auto-install + benchmark runs)
 - `mlflow_tracker.py` - MLflow tracking

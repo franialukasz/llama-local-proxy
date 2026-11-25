@@ -15,6 +15,10 @@ PROXY_URL = f"http://localhost:{PROXY_PORT}/v1/models"
 LLAMA_STATUS_URL = f"http://localhost:{PROXY_PORT}/proxy/llama-status"
 LLAMA_UPDATE_URL = f"http://localhost:{PROXY_PORT}/proxy/llama-update"
 LLAMA_UPDATE_STATUS_URL = f"http://localhost:{PROXY_PORT}/proxy/llama-update-status"
+# Generic engine endpoints (engine=llama|strata) - the runner-agnostic way to query any backend.
+ENGINE_STATUS_URL = f"http://localhost:{PROXY_PORT}/proxy/engine-status"
+ENGINE_UPDATE_URL = f"http://localhost:{PROXY_PORT}/proxy/engine-update"
+ENGINE_UPDATE_STATUS_URL = f"http://localhost:{PROXY_PORT}/proxy/engine-update-status"
 
 API_KEY = (CFG.get("security", {}).get("api_key") or "").strip() or None
 PROXY_HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
@@ -108,6 +112,39 @@ async def update_llama(force: bool = False) -> str:
                 r.raise_for_status()
                 state = r.json()
             return json.dumps(state, indent=2, ensure_ascii=False)
+        except Exception as e:
+            return f"Error: {str(e)}"
+
+@mcp.tool()
+async def check_strata_version(force: bool = False) -> str:
+    """
+    Checks whether the installed Strata engine is up to date (compares the version
+    recorded in engine/BUILD.json against the latest release on GitHub Niko1221/Strata).
+    By default returns the check result from proxy startup (no query to GitHub).
+    force=True - always ask GitHub for the latest version.
+    """
+    url = ENGINE_STATUS_URL + "?engine=strata" + ("&force=1" if force else "")
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(url, timeout=60, headers=PROXY_HEADERS)
+            response.raise_for_status()
+            return json.dumps(response.json(), indent=2, ensure_ascii=False)
+        except Exception as e:
+            return f"Error communicating with the proxy: {str(e)}"
+
+@mcp.tool()
+async def update_strata() -> str:
+    """
+    Starts a Strata update: the proxy runs the repo's ./update.sh in the background
+    (git pull + rebuild of the engine). It never rebuilds on its own - this tool only
+    fires when called explicitly. Returns the initial update state; poll the engine
+    update status (GET /proxy/engine-update-status?engine=strata) for progress.
+    """
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(ENGINE_UPDATE_URL + "?engine=strata", timeout=30, headers=PROXY_HEADERS)
+            response.raise_for_status()
+            return json.dumps(response.json(), indent=2, ensure_ascii=False)
         except Exception as e:
             return f"Error: {str(e)}"
 
