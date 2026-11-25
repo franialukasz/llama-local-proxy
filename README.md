@@ -103,6 +103,31 @@ Adding a backend means adding a runner module and a config block - the proxy cod
 does not change. Cross-engine switching (stopping one before starting the other)
 lives in the proxy's `BackendManager`.
 
+### Speed levers for the Strata engine
+
+Two channels, and only one of them survives an engine start:
+
+- `strata.engine_args` - the command line the proxy writes into the engine's own
+  config file. Strata's server regenerates parts of it (the drafter, the `--spec` /
+  `--draft-conf` pair, the pool size) and drops what it did not generate, so a lever
+  written here can silently disappear.
+- `strata.user_args` - merged **over** the generated arguments at every start
+  (`strata_control/user_args.py`). This is where a speed lever belongs.
+- Environment switches (`STRATA_*`) are not proxy config: they live in Strata's
+  `run-<model>.sh`, which `setup.sh --update` rewrites - re-apply them after an update.
+
+`config.json` is the source of truth: `sync_config()` rewrites the engine config's
+`args` before each start and keeps the previous file as `<config>.bak`, so editing the
+engine's file directly is undone by the next start.
+
+`tune_live.py` (repo root) measures the levers: a per-request sweep through the
+`strata_tune` block of the request body (no restart, for `spec_min_p`, `pcie_frac`,
+`prefill_pipe`, `aux_cpus`) and a restart harness - `ab <label>`, `ab-again <label>`,
+`ab_compare A B` - for the flags that need one. `bench_results/SPEED_QUEUE_2026-11-24.md`
+is the record of what was measured on the dev machine, what was kept and what was
+rejected with the numbers. Read it before changing a lever; the noise floor it states is
+why a single run of a tool is not a measurement.
+
 
 ## Benchmarking
 
@@ -137,3 +162,10 @@ book_url, latency_mode, exact_tg, no_cache, no_warmup, skip_coherence`
 - `llama_benchy.py` - llama-benchy integration (auto-install + benchmark runs)
 - `mlflow_tracker.py` - MLflow tracking
 - `example.config.json` - configuration template
+- `tune_live.py` - Strata speed harness: per-request sweep plus the `ab` / `ab-again` /
+  `ab_compare` restart comparison
+- `bench_strata.py`, `bench_compare.py`, `bench_context_scale.py` - the earlier
+  measurement scripts the 2026-11 records cite
+- `tests/` - `LLAMA_PROXY_NO_VENV=1 .venv/bin/python -m pytest tests/` (no engine is started)
+- `bench_results/` - the written records `SPEED_QUEUE_*.md` and `OPTIMIZATION_BACKLOG_*.md`
+  are in the repo; the raw JSON and logs beside them are not

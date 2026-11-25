@@ -149,6 +149,8 @@
     "_comment_config": "The engine's own config file (run-<model>.sh reads it). Before every start the proxy writes engine_args + context into its 'args' and the 'serve' keys into it, so config.json stays the single source of truth. The previous file is kept as <config>.bak. Omit it to let the proxy pick <app dir>/strata-<model>.json automatically.",
     "engine_args": [],
     "_comment_engine_args": "The engine command line without --serve (--serve is added by the run script). [] = leave the engine's own file alone. The context flags below are appended to this list.",
+    "user_args": [],
+    "_comment_user_args": "Flags the engine must keep. Strata's server rebuilds parts of the command line at every start (it picks the drafter, the --spec / --draft-conf pair, the pool size), and an option that is not in the list it generated is dropped. user_args is merged over the generated arguments instead, so a lever set here survives the start and an app update. Put speed levers here, not in engine_args: the engine normalizes those. Read bench_results/SPEED_QUEUE_*.md before adding one - every lever kept there has the measurement that justified it.",
     "parallel": 1,
     "_comment_parallel": "2..8: the proxy lets this many requests reach Strata at once and writes \"parallel\": N into the engine's config (its server turns it into --batch N: N conversations decode together in batch slots). 1 or absent: one request at a time, as before. Each slot is a full session in VRAM - check the engine's free-memory log before raising it. A request that switches the model or the backend always waits for all running ones to finish first",
     "context": {
