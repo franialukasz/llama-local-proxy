@@ -55,8 +55,30 @@ class EngineRunner(ABC):
     A runner must be safe to construct even when its engine is not installed -
     construction must not start anything or fail; only start() touches the engine."""
 
-    #: Short backend id used in config, endpoints and status ("llama", "strata").
+    #: Short backend id used in config, endpoints and status ("llama", "strata", ...).
     name = ""
+
+    #: True when the runner serves exactly one fixed model (a MoE engine like Strata,
+    #: Xolotl or RustingStrata). False when it serves any .gguf resolved from disk
+    #: (llama.cpp). The BackendManager uses this to decide how a request target maps to
+    #: a backend: a fixed-model runner is reached through its name, a multi-model one
+    #: through a model path.
+    fixed_model = False
+
+    #: How many requests the proxy may run against this engine at once (its batch slots).
+    #: The FIFO queue capacity is the largest value among the enabled fixed-model runners.
+    parallel = 1
+
+    #: The model name clients send to reach a fixed-model runner (None for llama.cpp).
+    model_id = None
+
+    #: Extra model names this fixed-model runner also serves (config `model_aliases`).
+    #: A shared model (the same GGUF served by two engines) can be named by either
+    #: engine's id; the proxy then keeps the active engine instead of switching.
+    model_aliases = ()
+
+    #: The engine's own log file, when the runner keeps one (used by the startup banner).
+    log_file = None
 
     # --- Lifecycle -------------------------------------------------------------
 
@@ -91,6 +113,13 @@ class EngineRunner(ABC):
     def status(self):
         """Engine-specific fields for GET /proxy/status (backend, current model,
         liveness, plus anything the engine wants to expose)."""
+
+    def live(self):
+        """What the running engine reports about itself right now (a live probe), or
+        None when the engine has nothing extra to expose. The proxy adds it to
+        GET /proxy/status as "<name>_live" when it is not None. Engines that can query
+        their own server override this (Strata reads its /metrics)."""
+        return None
 
     # --- Update management (optional per engine) -------------------------------
 

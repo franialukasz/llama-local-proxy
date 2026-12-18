@@ -148,5 +148,39 @@ async def update_strata() -> str:
         except Exception as e:
             return f"Error: {str(e)}"
 
+@mcp.tool()
+async def check_engine_version(engine: str, force: bool = False) -> str:
+    """
+    Checks whether an engine is up to date, for any backend: engine is one of the enabled
+    runner ids ("llama", "strata", "xolotl", "rustingstrata"). Compares the installed engine
+    with the latest release on its GitHub repository. By default returns the check result from
+    proxy startup (no query to GitHub). force=True - always ask GitHub for the latest version.
+    """
+    url = ENGINE_STATUS_URL + f"?engine={engine}" + ("&force=1" if force else "")
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(url, timeout=60, headers=PROXY_HEADERS)
+            response.raise_for_status()
+            return json.dumps(response.json(), indent=2, ensure_ascii=False)
+        except Exception as e:
+            return f"Error communicating with the proxy: {str(e)}"
+
+@mcp.tool()
+async def update_engine(engine: str) -> str:
+    """
+    Starts an update for any backend (engine is one of the enabled runner ids: "llama",
+    "strata", "xolotl", "rustingstrata"). llama.cpp downloads a build; the others run their
+    own update command in the background (git pull + rebuild, or `rustingstrata update`). It
+    never updates on its own - this tool only fires when called explicitly. Returns the initial
+    update state; poll GET /proxy/engine-update-status?engine=<engine> for progress.
+    """
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(ENGINE_UPDATE_URL + f"?engine={engine}", timeout=30, headers=PROXY_HEADERS)
+            response.raise_for_status()
+            return json.dumps(response.json(), indent=2, ensure_ascii=False)
+        except Exception as e:
+            return f"Error: {str(e)}"
+
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")

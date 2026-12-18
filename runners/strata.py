@@ -360,6 +360,7 @@ class StrataRunner(EngineRunner):
     """Runs Strata (run-<model>.sh) for its single fixed model and owns its process and port."""
 
     name = "strata"
+    fixed_model = True
 
     def __init__(self, cfg, base_dir, logger, log_dir):
         self.cfg = cfg or {}
@@ -374,6 +375,8 @@ class StrataRunner(EngineRunner):
         self.app_dir = _app_dir(self.path)
         self.model = s.get("model", "")
         self.model_id = s.get("model_id", "qwen3.8-flash-next")
+        # Extra names this engine also answers (see rustingstrata.model_aliases).
+        self.model_aliases = tuple(str(a).strip().lower() for a in (s.get("model_aliases") or []))
         self.port_num = int(s.get("port", 8080))
         self.ready_timeout = int(s.get("ready_timeout_s", 900))
         self.stop_timeout = int(s.get("stop_timeout_s", 60))

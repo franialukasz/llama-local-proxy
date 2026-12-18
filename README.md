@@ -62,9 +62,9 @@ curl -H "Authorization: Bearer <key>" http://192.168.1.50:9999/v1/models
 | Endpoint | Description |
 |---|---|
 | `GET /proxy/status` | active backend, current model, server state, queue |
-| `GET /proxy/engine-status?engine=llama\|strata&force=1` | installed vs latest for an engine (default: active) |
-| `POST /proxy/engine-update?engine=llama\|strata&force=1` | update an engine (llama.cpp downloads; Strata runs its update command in the background) |
-| `GET /proxy/engine-update-status?engine=llama\|strata` | progress of the current/last engine update |
+| `GET /proxy/engine-status?engine=llama\|strata\|xolotl\|rustingstrata&force=1` | installed vs latest for an engine (default: active) |
+| `POST /proxy/engine-update?engine=llama\|strata\|xolotl\|rustingstrata&force=1` | update an engine (llama.cpp downloads; the others run their own update command in the background) |
+| `GET /proxy/engine-update-status?engine=llama\|strata\|xolotl\|rustingstrata` | progress of the current/last engine update |
 | `GET /proxy/llama-status?force=1` | llama.cpp alias of `engine-status?engine=llama` |
 | `POST /proxy/llama-update?force=1` | llama.cpp alias of `engine-update?engine=llama` |
 | `GET /proxy/bench-models` | models available for benchmarking |
@@ -78,8 +78,26 @@ curl -H "Authorization: Bearer <key>" http://192.168.1.50:9999/v1/models
 
 Local LLM backends are pluggable "runners" behind a single interface, so the proxy
 never hard-codes an engine (dependency injection). `runners.build_runners()` reads
-`config.json` and returns a registry `{id: EngineRunner}`; `llama` is always present
-and `strata` only when `strata.enabled`.
+`config.json` and returns a registry `{id: EngineRunner}`; `llama` is always present,
+and `strata`, `xolotl` and `rustingstrata` only when their config block has `enabled: true`.
+`llama` is the multi-model backend (it serves any `.gguf` on disk); the others are
+fixed-model backends, each reached by the model name clients send.
+
+**Choosing the backend at startup**: on a terminal the proxy lists the enabled backends
+one per line (`1 [l] llama`, `2 [s] strata`, ..., the default marked `<- default`)
+and waits 30 s (`defaults.backend_timeout_s`) - answer with the number or the letter.
+Enter or no answer starts the default - the backend
+named in `defaults.backend` (or top-level `backend`), else `strata` when it is enabled,
+else `llama`. Without a TTY (systemd) or with `defaults.backend_prompt: false` there is
+no question and the default starts. Between requests, a request naming another backend's
+model switches engines automatically.
+
+**Serving one model with two engines** (`model_aliases`): a fixed-model runner can list
+extra names it also answers, e.g. `rustingstrata.model_aliases: ["qwen3.8-flash-next"]`
+lets clients configured for the Strata model keep working while RustingStrata is active -
+no model-name change needed. When a name is claimed by two enabled engines, **the active
+one serves it** (no switch); a request naming the other engine's own `model_id`
+(`qwen3.8-flash-next-rs`) still selects or switches to it.
 
 - `runners/base.py` - the `EngineRunner` interface (start/stop/is_alive/status plus
   update management) and version helpers.
@@ -97,6 +115,21 @@ and `strata` only when `strata.enabled`.
   rebuilds on its own. The runner auto-detects the install layout: on the v0.2.16+ layout the
   app (run script, engine config, engine) lives in `<path>/terminal` and the update command
   is `setup.sh --update`; on older clones they are at `<path>` and the command is `./update.sh`.
+- `runners/xolotl.py` - `XolotlRunner` + `XolotlUpdater`. Xolotl ([Indras-Mirror/Xolotl](https://github.com/Indras-Mirror/Xolotl))
+  is a frontier-MoE engine grown from Strata: a git clone built locally (cmake + ninja) that serves
+  several models behind one OpenAI/Anthropic server. Because it serves different models through
+  different commands, the runner is driven by a configurable `xolotl.serve_cmd`: a command list whose
+  entries may contain the placeholders `{port}`, `{model}`, `{pack}`, `{config}`, `{path}` and `{model_id}`,
+  substituted from the config block, with `engine_args` appended. The updater checks the clone's git tag
+  against the newest GitHub release (Xolotl publishes no releases yet, so it reports the manual update
+  command) and can run the repo's update script (`update.sh`, else `setup.sh --update`) in the background.
+- `runners/rustingstrata.py` - `RustingStrataRunner` + `RustingStrataUpdater`. RustingStrata
+  ([RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata)) is a pure-Rust GGUF engine:
+  a single binary (no C++/ggml build) that runs MoE models bigger than VRAM on CUDA/Vulkan. The runner starts
+  `rustingstrata serve --model <path> --gpu --addr <host>:<port>` for the model in `rustingstrata.model`.
+  The binary is found at `rustingstrata.path`, else `~/.local/bin/rustingstrata`, else on `PATH`. The updater
+  reads the installed version from `rustingstrata --version`, compares it with the newest GitHub release, and
+  can run `rustingstrata update` in the background.
 - `runners/net.py` - shared port/process helpers.
 
 Adding a backend means adding a runner module and a config block - the proxy code
@@ -153,10 +186,17 @@ Optional params: `depths, pp, tg, runs, concurrency, tokenizer, format,
 book_url, latency_mode, exact_tg, no_cache, no_warmup, skip_coherence`
 (lists comma-separated).
 
+Comparing the two MoE engines on the same model: `bench_strata.py <label> <iter>` measures
+the Strata serve directly (127.0.0.1:8080), `bench_rustingstrata.py <label> <iter>` measures
+the RustingStrata serve directly (127.0.0.1:8081) with the same protocol and CSV format -
+start it through the proxy first (a request with `model: "qwen3.8-flash-next-rs"` switches
+the backend; the engines cannot hold the model in RAM at once). Then
+`bench_compare.py <strata-label> <rustingstrata-label>` reports the medians and the delta.
+
 ## Files
 
 - `llama_proxy.py` - main proxy (HTTP, queue, security, backend switching via `BackendManager`)
-- `runners/` - pluggable engine runners: `base.py` (interface), `llama_cpp.py`, `strata.py`, `net.py`
+- `runners/` - pluggable engine runners: `base.py` (interface), `llama_cpp.py`, `strata.py`, `xolotl.py`, `rustingstrata.py`, `net.py`
 - `llama_updater.py` - llama.cpp updater CLI (thin wrapper over `runners.llama_cpp`)
 - `llama_mcp_server.py` - MCP server
 - `llama_benchy.py` - llama-benchy integration (auto-install + benchmark runs)
@@ -164,8 +204,9 @@ book_url, latency_mode, exact_tg, no_cache, no_warmup, skip_coherence`
 - `example.config.json` - configuration template
 - `tune_live.py` - Strata speed harness: per-request sweep plus the `ab` / `ab-again` /
   `ab_compare` restart comparison
-- `bench_strata.py`, `bench_compare.py`, `bench_context_scale.py` - the earlier
-  measurement scripts the 2026-11 records cite
+- `bench_strata.py`, `bench_rustingstrata.py`, `bench_compare.py`, `bench_context_scale.py` -
+  the earlier measurement scripts the 2026-11 records cite (`bench_rustingstrata.py` is the
+  same protocol aimed at the RustingStrata serve, so its CSVs compare against Strata's)
 - `tests/` - `LLAMA_PROXY_NO_VENV=1 .venv/bin/python -m pytest tests/` (no engine is started)
 - `bench_results/` - the written records `SPEED_QUEUE_*.md` and `OPTIMIZATION_BACKLOG_*.md`
   are in the repo; the raw JSON and logs beside them are not

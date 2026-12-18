@@ -13,6 +13,7 @@ import urllib.error
 import threading
 import logging
 import socket
+import select
 from collections import deque
 from mlflow_tracker import MLflowTracker
 import llama_benchy
@@ -92,7 +93,13 @@ class BackendManager:
     """Owns the runner registry and which backend is active, and keeps the right
     engine running between requests. It is the only place that knows about more than
     one engine at a time (it stops one before starting the other); each runner still
-    owns its own process and port."""
+    owns its own process and port.
+
+    It is generic over the registry: "llama" is the multi-model backend (it serves any
+    .gguf resolved from disk), every other runner is a fixed-model backend (it serves one
+    model named in config.json and is reached through its name). A request target is
+    therefore either None (keep the current backend), a fixed-model runner's name, or a
+    llama.cpp model path."""
 
     def __init__(self, runners, logger):
         self.runners = runners
@@ -103,69 +110,82 @@ class BackendManager:
     def active_runner(self):
         return self.runners[self.active]
 
-    def ensure_server(self, target_path):
+    def classify_target(self, target):
+        """Maps an ensure_server target to (backend_name, model_path_or_None).
+        target: None (keep the active backend), a fixed-model runner's name, or a
+        llama.cpp model path (which only the multi-model backend can serve)."""
+        if target is None:
+            return self.active, None
+        runner = self.runners.get(target)
+        if runner is not None and runner.fixed_model:
+            return target, None
+        return "llama", target
+
+    def needs_switch(self, target):
+        """True when serving `target` would change the active backend, or (staying on
+        llama.cpp) switch the loaded model. Used to decide whether a request must drain
+        the queue before the switch."""
+        wanted, model_path = self.classify_target(target)
+        if wanted != self.active:
+            return True
+        runner = self.runners[wanted]
+        if runner.fixed_model:
+            return False  # a fixed-model backend always serves its one model
+        return model_path is not None and model_path != runner.current_target()
+
+    def ensure_server(self, target):
         """Makes sure the right backend is running with the right model.
-        target_path: None (keep the current one), a llama.cpp model path, or "strata".
-        Call with self.lock held and the turn taken (nobody is generating)."""
-        strata = self.runners.get("strata")
-        llama = self.runners["llama"]
+        target: None (keep the current one), a fixed-model runner's name, or a llama.cpp
+        model path. Call with self.lock held and the turn taken (nobody is generating)."""
+        wanted, model_path = self.classify_target(target)
+        active = self.active
 
-        if self.active == "strata":
-            # Keep Strata (no target, or an explicit Strata target): just make sure it is alive.
-            if target_path is None or target_path == "strata":
-                if not strata.is_alive():
-                    self.logger.warning("Strata is not running - starting it")
-                    if not strata.start():
-                        return False, "Failed to start Strata"
+        if wanted == active:
+            runner = self.runners[active]
+            if runner.fixed_model:
+                # Keep a fixed-model backend: just make sure it is alive.
+                if not runner.is_alive():
+                    self.logger.warning(f"{runner.name} is not running - starting it")
+                    if not runner.start():
+                        return False, f"Failed to start {runner.name}"
                 return True, None
-            # --- Backend switch: Strata -> llama.cpp ---
-            self.logger.info(f"Switching backend: Strata -> llama.cpp ({os.path.basename(target_path)}) - "
-                             f"stopping Strata first (RAM release can take a while)")
-            strata.stop()
-            self.active = "llama"
-            if not llama.start(target_path):
-                self.logger.error("llama-server failed to start - switching back to Strata")
-                self.active = "strata"
-                strata.start()
-                return False, "Failed to start llama-server (switched back to Strata)"
+            # Keep llama.cpp: start it if it died, or switch the loaded model.
+            if not runner.is_alive():
+                runner.stop()  # clean up a process that died in the meantime
+                path = model_path
+                if path is None:
+                    models = get_models_map()
+                    if not models:
+                        return False, "No models found in the model directory"
+                    path = list(models.values())[0]
+                    self.logger.info(f"No model name in the request - starting the first one: "
+                                     f"{os.path.basename(path)}")
+                if not runner.start(path):
+                    return False, "Failed to start llama-server"
+                return True, None
+            if model_path is not None and model_path != runner.current_target():
+                self.logger.info(f"Switching model: {os.path.basename(runner.current_target() or '?')} -> "
+                                 f"{os.path.basename(model_path)}")
+                runner.stop()
+                if not runner.start(model_path):
+                    return False, "Failed to start llama-server"
             return True, None
 
-        # active == llama
-        if target_path == "strata":
-            # --- Backend switch: llama.cpp -> Strata ---
-            self.logger.info("Switching backend: llama.cpp -> Strata (stopping llama-server, "
-                             "loading the model - this takes a few minutes)")
-            prev_model = llama.current_target()
-            llama.stop()
-            self.active = "strata"
-            if not strata.start():
-                self.logger.error("Strata failed to start - switching back to llama.cpp")
-                self.active = "llama"
-                if prev_model:
-                    llama.start(prev_model)
-                return False, "Failed to start Strata (switched back to llama.cpp)"
-            return True, None
-
-        if not llama.is_alive():
-            llama.stop()  # clean up a process that died in the meantime
-            if target_path is None:
-                models = get_models_map()
-                if not models:
-                    return False, "No models found in the model directory"
-                target_path = list(models.values())[0]
-                self.logger.info(f"No model name in the request - starting the first one: "
-                                 f"{os.path.basename(target_path)}")
-            if not llama.start(target_path):
-                return False, "Failed to start llama-server"
-            return True, None
-
-        # llama is running - possibly switch the model (only now, between requests)
-        if target_path is not None and target_path != llama.current_target():
-            self.logger.info(f"Switching model: {os.path.basename(llama.current_target() or '?')} -> "
-                             f"{os.path.basename(target_path)}")
-            llama.stop()
-            if not llama.start(target_path):
-                return False, "Failed to start llama-server"
+        # --- Backend switch: active -> wanted (stop the current engine first) ---
+        prev = self.runners[active]
+        self.logger.info(f"Switching backend: {active} -> {wanted} (stopping {active} first, "
+                         f"loading the model - this can take a few minutes)")
+        prev_model = prev.current_target()
+        prev.stop()
+        self.active = wanted
+        new = self.runners[wanted]
+        start_arg = None if new.fixed_model else model_path
+        if not new.start(start_arg):
+            self.logger.error(f"{wanted} failed to start - switching back to {active}")
+            self.active = active
+            if prev_model:
+                prev.start(prev_model)
+            return False, f"Failed to start {wanted} (switched back to {active})"
         return True, None
 
     def stop_all(self):
@@ -253,8 +273,11 @@ class FIFOTurn:
         with self._lock:
             return self._active - self._barriers
 
-_strata_runner = RUNNERS.get("strata")
-turn = FIFOTurn(_strata_runner.parallel if _strata_runner else 1)
+# The queue capacity is the largest "parallel" among the enabled fixed-model runners
+# (llama.cpp is always one request at a time). A request that switches the backend or the
+# model still drains the queue first, whatever the capacity.
+_fixed_runners = [r for r in RUNNERS.values() if r.fixed_model]
+turn = FIFOTurn(max([r.parallel for r in _fixed_runners], default=1))
 
 class RateLimiter:
     """Sliding window per client IP: at most N requests per 60 seconds."""
@@ -312,23 +335,65 @@ def _pick_security_mode():
     logger.warning("security.mode not set in config.json and no TTY - defaulting to 'local' (no auth)!")
     return "local"
 
+def _backend_from_answer(ans):
+    """Maps a prompt answer to a runner id: its number in the prompt (1 / 2 / 3 ...),
+    the full name or its first letter (l / s / x / r). None when the answer is empty
+    or names nothing enabled."""
+    ans = str(ans).strip().lower()
+    if ans in RUNNERS:
+        return ans
+    shortcut = {name[0]: name for name in RUNNERS}  # first letter
+    if shortcut.get(ans):
+        return shortcut[ans]
+    if ans.isdigit():  # number as listed in the prompt (1-based)
+        names = list(RUNNERS.keys())
+        i = int(ans) - 1
+        if 0 <= i < len(names):
+            return names[i]
+    return None
+
+
 def _pick_backend():
-    """'llama' (llama.cpp via llama-server) or 'strata' (the MoE runner).
-    strata.backend in config.json wins; else an interactive prompt (TTY);
-    else 'llama' (non-interactive start, e.g. systemd)."""
-    if "strata" not in RUNNERS:
+    """Which backend starts by default: 'llama' or one of the enabled fixed-model runners.
+    On a terminal the proxy asks and waits 30 s (defaults.backend_timeout_s); no answer or
+    Enter picks the default. The default is the backend named in config.json (top-level
+    "backend", "defaults.backend" or the legacy strata.backend), else 'strata' when it is
+    enabled, else 'llama'. Without a TTY (systemd) or with defaults.backend_prompt=false
+    there is no question and the default starts."""
+    if len(RUNNERS) == 1:
         return "llama"
-    forced = str(CFG.get("strata", {}).get("backend") or "").strip().lower()
-    if forced in ("llama", "strata"):
-        return forced
-    if sys.stdin.isatty():
+    default = str(CFG.get("backend") or CFG.get("defaults", {}).get("backend") or "").strip().lower()
+    if not default and "strata" in RUNNERS:  # legacy: the backend key used to live in strata
+        default = str(CFG.get("strata", {}).get("backend") or "").strip().lower()
+    if default not in RUNNERS:
+        default = "strata" if "strata" in RUNNERS else "llama"
+    if not sys.stdin.isatty() or not CFG.get("defaults", {}).get("backend_prompt", True):
+        return default
+    names = list(RUNNERS.keys())
+    timeout = int(CFG.get("defaults", {}).get("backend_timeout_s", 30))
+    print("[backend] Which backend? (number or letter)")
+    for i, name in enumerate(names):
+        mark = "  <- default" if name == default else ""
+        print(f"  {i + 1} [{name[0]}] {name}{mark}")
+    print(f"Enter or {timeout}s of no answer starts {default}")
+    ans = ""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if ready:
+            ans = sys.stdin.readline()
+    except (OSError, ValueError):  # stdin is not selectable (closed or redirected)
         try:
-            ans = input("[backend] Which backend? [l]lama.cpp (llama-proxy) / [s]trata (Qwen 125B MoE) [l]: ").strip().lower()
+            ans = input()
         except (EOFError, KeyboardInterrupt):
-            ans = "l"
-        return "strata" if ans in ("s", "strata") else "llama"
-    logger.warning("strata is enabled but strata.backend is not set in config.json and there is no TTY - defaulting to 'llama'")
-    return "llama"
+            ans = ""
+    except KeyboardInterrupt:
+        ans = ""
+    picked = _backend_from_answer(ans)
+    if picked is None:
+        if ans.strip():
+            logger.warning(f"Unknown backend '{ans.strip()}' - starting {default}")
+        return default
+    return picked
 
 def configure_security(mode):
     """Applies the access mode: 'local' = no auth/limits, 'internet' = API key + limits."""
@@ -378,17 +443,36 @@ def resolve_model_path(model_name):
             return path
     return None
 
+def _claims_name(runner, name):
+    """True when the lowered requested name is exactly the runner's model_id or one of
+    its model_aliases - the runner's own names, not a fragment match."""
+    mid = (runner.model_id or "").lower()
+    return (mid and name == mid) or name in getattr(runner, "model_aliases", ())
+
+
 def _route_target(model_name):
-    """Maps a requested model name to an ensure_server target: "strata", a llama.cpp
-    model path, or None (no specific model). Routing to Strata is decided by the Strata
-    runner itself (handles_model); everything else is resolved as a .gguf on disk."""
-    strata = RUNNERS.get("strata")
-    if strata and strata.handles_model(model_name):
-        return "strata"
+    """Maps a requested model name to an ensure_server target: a fixed-model runner's name,
+    a llama.cpp model path, or None (no specific model). Routing to a fixed-model backend is
+    decided by that runner itself (handles_model); everything else is resolved as a .gguf on
+    disk (served by llama.cpp). An exact model_id/alias match wins over a fragment match, so
+    one runner's id being a prefix of another's (strata: "qwen3.8-flash-next", rustingstrata:
+    "qwen3.8-flash-next-rs") still routes to the runner the name names exactly. When several
+    runners claim the name exactly (a shared model - rustingstrata.model_aliases), the active
+    one wins: the engine you started keeps serving the shared name, and only a name it cannot
+    serve switches the backend."""
+    if model_name:
+        name = str(model_name).strip().lower()
+        exact = [r.name for r in RUNNERS.values() if r.fixed_model and _claims_name(r, name)]
+        if exact:
+            return BACKENDS.active if BACKENDS.active in exact else exact[0]
+        handled = [n for n, r in RUNNERS.items() if r.fixed_model and r.handles_model(model_name)]
+        if handled:
+            return BACKENDS.active if BACKENDS.active in handled else handled[0]
     return resolve_model_path(model_name)
 
 def _engine_from_query(path):
-    """Parses ?engine=llama|strata from a request path; defaults to the active backend."""
+    """Parses ?engine=<runner id> from a request path (llama|strata|xolotl|rustingstrata);
+    defaults to the active backend."""
     from urllib.parse import urlparse, parse_qs
     q = parse_qs(urlparse(path).query)
     engine = (q.get("engine") or [""])[0].strip().lower()
@@ -522,7 +606,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         return True
 
     def handle_forward(self, method, body=None):
-        """Forwards the request to the active backend (llama-server or Strata).
+        """Forwards the request to the active backend (llama-server or a fixed-model engine).
         Returns a dict with the status and the response body (for mlflow logging)."""
         backend_port = BACKENDS.active_runner().port()
         url = f"http://localhost:{backend_port}{self.path}"
@@ -619,7 +703,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"status": "ok"}).encode('utf-8'))
             return
 
-        # Engine version status (installed vs latest). ?engine=llama|strata (default: active).
+        # Engine version status (installed vs latest). ?engine=<runner id> (default: active).
         # force=1 = always ask GitHub (default: cached result, no query).
         if self.path.startswith("/proxy/engine-status"):
             runner = _engine_from_query(self.path)
@@ -696,17 +780,33 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     "mlflow": TRACKER.status(),
                 }
                 status.update(runner.status())
-            if runner.name == "strata":
+            live = runner.live()
+            if live is not None:
                 # outside the lock: a status request must not hold the queue behind a network call
-                status["strata_live"] = runner.live()
+                status[f"{runner.name}_live"] = live
             self.send_json(200, status)
             return
 
         # Override /v1/models - return ALL models from disk, not just loaded one
-        # (Strata mode: forward - Strata lists its own model)
+        # (a fixed-model backend: ask it for its list and add the proxy-side names -
+        # model_id and model_aliases - so a client configured for a shared model name
+        # still finds it while the other engine is active)
         if self.path == "/v1/models":
-            if BACKENDS.active == "strata":
-                self.handle_forward('GET')
+            active = BACKENDS.active_runner()
+            if active.fixed_model:
+                try:
+                    with urllib.request.urlopen(f"http://localhost:{active.port()}/v1/models", timeout=10) as r:
+                        data = json.loads(r.read().decode())
+                except Exception:
+                    data = {"object": "list", "data": []}
+                if not isinstance(data.get("data"), list):
+                    data["data"] = []
+                ids = {m.get("id") for m in data["data"]}
+                for n in [active.model_id] + list(active.model_aliases or ()):
+                    if n and n not in ids:
+                        data["data"].append({"id": n, "object": "model", "created": int(time.time()),
+                                             "owned_by": f"local-{active.name}"})
+                self.send_json(200, data)
                 return
             models = get_models_map()
             seen = set()
@@ -726,14 +826,18 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         "created": int(time.time()),
                         "owned_by": "local",
                     })
-            strata = RUNNERS.get("strata")
-            if strata and strata.model_id not in seen:
-                unique_models.append({
-                    "id": strata.model_id,
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "local-strata",
-                })
+            for runner in RUNNERS.values():
+                if not runner.fixed_model:
+                    continue
+                for n in [runner.model_id] + list(runner.model_aliases or ()):
+                    if n and n not in seen:
+                        seen.add(n)
+                        unique_models.append({
+                            "id": n,
+                            "object": "model",
+                            "created": int(time.time()),
+                            "owned_by": f"local-{runner.name}",
+                        })
             response = {
                 "object": "list",
                 "data": unique_models,
@@ -751,7 +855,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         if not self._check_access():
             return
 
-        # Update an engine from its source (?engine=llama|strata, default: active; force=1 = re-download).
+        # Update an engine from its source (?engine=<runner id>, default: active; force=1 = re-download).
         # llama.cpp downloads a build; Strata reports the manual update command (it rebuilds via ./update.sh).
         if self.path.startswith("/proxy/engine-update"):
             runner = _engine_from_query(self.path)
@@ -851,31 +955,20 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             logger.warning(f"JSON parse error: {e}")
 
-        if BACKENDS.active == "strata":
-            strata = RUNNERS.get("strata")
-            if model_name is None or (strata and strata.handles_model(model_name)):
-                target_path = None  # Strata stays
-            else:
-                target_path = resolve_model_path(model_name)
-                if target_path is None:
-                    self.send_json_error(404, f"Unknown model: {model_name} (not a llama.cpp model on disk, "
-                                              f"and not the Strata model '{strata.model_id}')")
-                    return
-        else:
-            target_path = _route_target(model_name)
+        target_path = _route_target(model_name)
+        # A fixed-model backend is active: a request that names a specific model it does not
+        # serve, and that is not a llama.cpp model on disk either, is a mistake - reject it
+        # rather than silently serving the active backend's own model.
+        active_runner = BACKENDS.active_runner()
+        if active_runner.fixed_model and model_name and target_path is None:
+            self.send_json_error(404, f"Unknown model: {model_name} (not a llama.cpp model on disk, "
+                                      f"and not the {active_runner.name} model '{active_runner.model_id}')")
+            return
         desc = f"POST {self.path} [model: {model_name}, IP: {self.client_address[0]}]"
 
-        # --- QUEUING: up to `parallel` requests at once for Strata, one at a time for llama.cpp;
-        # a request that would switch the model or the backend waits for all running ones to finish ---
-        active = BACKENDS.active
-        current = BACKENDS.active_runner().current_target()
-        needs_switch = (
-            target_path == "strata" and active != "strata"
-        ) or (
-            active == "strata" and target_path is not None and target_path != "strata"
-        ) or (
-            active != "strata" and target_path is not None and target_path != current
-        )
+        # --- QUEUING: up to the active engine's parallel capacity at once; a request that
+        # would switch the model or the backend waits for all running ones to finish ---
+        needs_switch = BACKENDS.needs_switch(target_path)
         pos = turn.acquire(desc, barrier=needs_switch)
         try:
             with BACKENDS.lock:
@@ -944,7 +1037,7 @@ def run_proxy():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    # Backend: llama.cpp (llama-server) or Strata (MoE)
+    # Backend: llama.cpp (llama-server) or one of the enabled fixed-model engines
     BACKENDS.active = _pick_backend()
     logger.info(f"Backend: {BACKENDS.active}")
 
@@ -1009,25 +1102,27 @@ def run_proxy():
         print(f"Target Port: {active_runner.port()}")
         print(f"llama.cpp:   {llama_ver or '?'} ({llama_bt}) -> {llama_bin}")
         print(f"Default Model: {DEFAULT_MODEL}")
-        if "strata" in RUNNERS:
-            print(f"Strata:      {RUNNERS['strata'].model_id} (auto-switches on request)")
+        for name, runner in RUNNERS.items():
+            if runner.fixed_model:
+                print(f"{name.capitalize():<11} {runner.model_id} (auto-switches on request)")
         print(f"MLflow:      {TRACKER.status()} ({TRACKER.tracking_uri})")
         print(f"Access:      {'INTERNET - API key required' if API_KEY else 'LOCAL - no authentication, no limits'}")
         print(f"Logs: {LOG_FILE}")
         print(f"===========================\n")
     else:
-        # Strata: start the MoE runner (the model loads in 30-90 s)
-        if not active_runner.start():
-            logger.error("Failed to start Strata")
-        print(f"=== Llama Dynamic Proxy (Strata) ===")
+        # A fixed-model backend (Strata / Xolotl / RustingStrata): start it (the model loads slowly).
+        runner = active_runner
+        if not runner.start():
+            logger.error(f"Failed to start {runner.name}")
+        print(f"=== Llama Dynamic Proxy ({runner.name}) ===")
         print(f"Local IP:    {local_ip}")
         print(f"Proxy:       http://{local_ip}:{PROXY_PORT}")
-        print(f"Target Port: {active_runner.port()}")
-        print(f"Backend:     Strata {active_runner.model} ({active_runner.model_id})")
+        print(f"Target Port: {runner.port()}")
+        print(f"Backend:     {runner.name} ({runner.model_id})")
         print(f"llama.cpp:   {DEFAULT_MODEL} (auto-switches on request)")
         print(f"MLflow:      {TRACKER.status()} ({TRACKER.tracking_uri})")
         print(f"Access:      {'INTERNET - API key required' if API_KEY else 'LOCAL - no authentication, no limits'}")
-        print(f"Logs: {LOG_FILE} / {active_runner.log_file}")
+        print(f"Logs: {LOG_FILE} / {runner.log_file}")
         print(f"====================================\n")
 
     # HTTP server in a background thread - the main thread stays free for
