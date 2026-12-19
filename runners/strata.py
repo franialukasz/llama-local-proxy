@@ -357,7 +357,9 @@ class StrataUpdater:
 
 
 class StrataRunner(EngineRunner):
-    """Runs Strata (run-<model>.sh) for its single fixed model and owns its process and port."""
+    """Runs Strata (run-<model>.sh) and owns its process and port. Single-model by
+    default; with a "models" registry in config.json it becomes model-switching: a
+    request for another build's name stops this engine and starts that build instead."""
 
     name = "strata"
     fixed_model = True
@@ -398,6 +400,47 @@ class StrataRunner(EngineRunner):
         self.log_keep_launches = int(s.get("log_keep_launches", 3))
         self.log_keep_days = int(s.get("log_keep_days", 7))
 
+        # "models": optional registry of the builds this engine can switch between at
+        # request time. The top-level fields above describe the default build; an entry
+        # with the same id replaces it. An entry's engine_args/context default to empty,
+        # which means "keep the args the engine's own config file already has" (sync_config
+        # then leaves that file untouched).
+        self._registry = {}
+        self._by_name = {}
+        self._registry[self.model_id] = {
+            "id": self.model_id, "model": self.model, "config": self.config_file,
+            "engine_args": list(self.engine_args), "context": dict(self.context),
+            "user_args": list(self.user_args), "aliases": list(self.model_aliases),
+        }
+        for entry in (s.get("models") or []):
+            if not isinstance(entry, dict):
+                continue
+            build_id = str(entry.get("id") or "").strip().lower()
+            if not build_id:
+                continue
+            model = str(entry.get("model") or self.model)
+            self._registry[build_id] = {
+                "id": build_id,
+                "model": model,
+                "config": entry.get("config") or (
+                    os.path.join(self.app_dir, f"strata-{model.lower()}.json") if self.app_dir else ""),
+                "engine_args": [str(a) for a in (entry.get("engine_args") or [])],
+                "context": dict(entry.get("context") or {}),
+                "user_args": [str(a) for a in (entry.get("user_args") or [])],
+                "aliases": [str(a).strip().lower() for a in (entry.get("aliases") or []) if str(a).strip()],
+            }
+        for build_id, entry in self._registry.items():
+            self._by_name[build_id] = build_id
+            for alias in entry["aliases"]:
+                self._by_name.setdefault(alias, build_id)
+        # The top-level model_aliases always reach the default build - even when a
+        # registry entry with the same id replaced it (that entry's aliases win, these
+        # only fill the gaps).
+        for alias in self.model_aliases:
+            self._by_name.setdefault(str(alias).strip().lower(), self.model_id)
+        self.model_switching = len(self._registry) > 1
+        self._active_build = self.model_id
+
         self.updater = StrataUpdater(s, self.path, logger)
         self._process = None
         self._log_handle = None
@@ -411,17 +454,69 @@ class StrataRunner(EngineRunner):
         return self._process is not None and self._process.poll() is None
 
     def current_target(self):
-        return self.model_id if self.is_alive() else None
+        return self._active_build if self.is_alive() else None
 
     def handles_model(self, model_name):
-        """True when the requested model name refers to the Strata model."""
+        """True when the requested model name is one of this engine's builds (a registry
+        id, an alias, or a run-script model name) or a fragment of its default model id
+        (Strata serves variant tags like "qwen3.8-flash-next-iq3_xxs" itself)."""
         if not model_name:
             return False
         name = str(model_name).strip().lower()
+        if name in self._by_name:
+            return True
+        for entry in self._registry.values():
+            if entry["model"].lower() == name:
+                return True
         mid = self.model_id.lower()
-        return name == mid or mid in name
+        return bool(mid) and mid in name
+
+    def resolve_target(self, target):
+        """The canonical build id a request target names, or None when it is not one of
+        this engine's builds."""
+        build = self._resolve_build(target)
+        return build["id"] if build else None
+
+    def model_names(self):
+        names = []
+        for entry in self._registry.values():
+            names.append(entry["id"])
+            names += entry["aliases"]
+        for alias in self.model_aliases:
+            if alias not in names:
+                names.append(alias)
+        return names
+
+    def _resolve_build(self, target):
+        """The registry entry a start() target names: None (or empty) -> the build the
+        engine was last asked for (the default at startup); an id, an alias or a
+        run-script model name -> its entry; anything else -> None."""
+        if target is None or not str(target).strip():
+            return self._registry.get(self._active_build) or self._registry.get(self.model_id)
+        key = str(target).strip().lower()
+        build_id = self._by_name.get(key)
+        if build_id:
+            return self._registry.get(build_id)
+        for entry in self._registry.values():
+            if entry["model"].lower() == key:
+                return entry
+        return None
 
     def start(self, target=None):
+        # Resolve the requested build first: an unknown name must fail without touching
+        # the port or the engine's config file.
+        build = self._resolve_build(target)
+        if build is None:
+            self.logger.error(f"Strata: no build named '{target}' - known builds: "
+                              f"{', '.join(sorted(self._registry))}")
+            return False
+        self._active_build = build["id"]
+        self.model = build["model"] or self.model
+        self.config_file = build["config"] or self.config_file
+        self.engine_args = list(build["engine_args"])
+        self.context = dict(build["context"])
+        self.user_args = list(build["user_args"])
+
         # llama-server and Strata cannot share this machine (RAM + VRAM) - the proxy
         # stops the other backend before calling us; here we only guard our own port.
         if self._process is None or self._process.poll() is not None:
@@ -623,8 +718,9 @@ class StrataRunner(EngineRunner):
     def status(self):
         return {
             "backend": "strata",
-            "current_model": self.model_id if self.is_alive() else None,
+            "current_model": self._active_build if self.is_alive() else None,
             "server_alive": self.is_alive(),
+            "strata_models": sorted(self._registry),
             "strata_context": self.context,
             "strata_args": self.engine_args_full(),
         }

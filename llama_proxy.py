@@ -112,48 +112,62 @@ class BackendManager:
 
     def classify_target(self, target):
         """Maps an ensure_server target to (backend_name, model_path_or_None).
-        target: None (keep the active backend), a fixed-model runner's name, or a
-        llama.cpp model path (which only the multi-model backend can serve)."""
+        target: None (keep the active backend), a fixed-model runner's name, a model name
+        owned by a model-switching runner (a Strata build id/alias), or a llama.cpp model
+        path (which only the multi-model backend can serve)."""
         if target is None:
             return self.active, None
         runner = self.runners.get(target)
-        if runner is not None and runner.fixed_model:
-            return target, None
+        if runner is not None:
+            if runner.fixed_model:
+                return target, None
+            return "llama", target
+        # Not a runner name: a model-switching runner may own it as one of its builds.
+        for r in self.runners.values():
+            if getattr(r, "model_switching", False) and r.handles_model(target):
+                return r.name, str(target)
         return "llama", target
 
     def needs_switch(self, target):
-        """True when serving `target` would change the active backend, or (staying on
-        llama.cpp) switch the loaded model. Used to decide whether a request must drain
-        the queue before the switch."""
+        """True when serving `target` would change the active backend or reload an engine
+        (switch the loaded model on llama.cpp, or load another Strata build). Used to
+        decide whether a request must drain the queue before the switch."""
         wanted, model_path = self.classify_target(target)
         if wanted != self.active:
             return True
         runner = self.runners[wanted]
+        if getattr(runner, "model_switching", False):
+            if model_path is None:
+                return False  # "keep Strata as it is"
+            want = runner.resolve_target(model_path)
+            return want is not None and want != runner.current_target()
         if runner.fixed_model:
             return False  # a fixed-model backend always serves its one model
         return model_path is not None and model_path != runner.current_target()
 
     def ensure_server(self, target):
         """Makes sure the right backend is running with the right model.
-        target: None (keep the current one), a fixed-model runner's name, or a llama.cpp
-        model path. Call with self.lock held and the turn taken (nobody is generating)."""
+        target: None (keep the current one), a fixed-model runner's name, a model name
+        owned by a model-switching runner, or a llama.cpp model path.
+        Call with self.lock held and the turn taken (nobody is generating)."""
         wanted, model_path = self.classify_target(target)
         active = self.active
 
         if wanted == active:
             runner = self.runners[active]
-            if runner.fixed_model:
+            if runner.fixed_model and not getattr(runner, "model_switching", False):
                 # Keep a fixed-model backend: just make sure it is alive.
                 if not runner.is_alive():
                     self.logger.warning(f"{runner.name} is not running - starting it")
                     if not runner.start():
                         return False, f"Failed to start {runner.name}"
                 return True, None
-            # Keep llama.cpp: start it if it died, or switch the loaded model.
+            # llama.cpp, or Strata with a models registry: start it if it died, or
+            # switch the loaded model / build.
             if not runner.is_alive():
                 runner.stop()  # clean up a process that died in the meantime
                 path = model_path
-                if path is None:
+                if path is None and not getattr(runner, "model_switching", False):
                     models = get_models_map()
                     if not models:
                         return False, "No models found in the model directory"
@@ -161,14 +175,18 @@ class BackendManager:
                     self.logger.info(f"No model name in the request - starting the first one: "
                                      f"{os.path.basename(path)}")
                 if not runner.start(path):
-                    return False, "Failed to start llama-server"
+                    return False, f"Failed to start {runner.name}"
                 return True, None
-            if model_path is not None and model_path != runner.current_target():
-                self.logger.info(f"Switching model: {os.path.basename(runner.current_target() or '?')} -> "
-                                 f"{os.path.basename(model_path)}")
-                runner.stop()
-                if not runner.start(model_path):
-                    return False, "Failed to start llama-server"
+            if model_path is not None:
+                current = runner.current_target()
+                want = runner.resolve_target(model_path) if getattr(runner, "model_switching", False) \
+                    else model_path
+                if want is not None and want != current:
+                    self.logger.info(f"Switching model: {current} -> {want} (reloading the engine - "
+                                     f"this can take a few minutes)")
+                    runner.stop()
+                    if not runner.start(model_path):
+                        return False, f"Failed to start {runner.name} with {model_path}"
             return True, None
 
         # --- Backend switch: active -> wanted (stop the current engine first) ---
@@ -179,7 +197,10 @@ class BackendManager:
         prev.stop()
         self.active = wanted
         new = self.runners[wanted]
-        start_arg = None if new.fixed_model else model_path
+        if getattr(new, "model_switching", False):
+            start_arg = model_path  # a build id/name, or None for its default build
+        else:
+            start_arg = None if new.fixed_model else model_path
         if not new.start(start_arg):
             self.logger.error(f"{wanted} failed to start - switching back to {active}")
             self.active = active
@@ -444,30 +465,41 @@ def resolve_model_path(model_name):
     return None
 
 def _claims_name(runner, name):
-    """True when the lowered requested name is exactly the runner's model_id or one of
-    its model_aliases - the runner's own names, not a fragment match."""
+    """True when the lowered requested name is exactly one of the runner's model names -
+    its model_id, an alias, or (for a model-switching runner) a build id from its models
+    registry. Not a fragment match."""
     mid = (runner.model_id or "").lower()
-    return (mid and name == mid) or name in getattr(runner, "model_aliases", ())
+    if mid and name == mid:
+        return True
+    if name in getattr(runner, "model_aliases", ()):
+        return True
+    if getattr(runner, "model_switching", False) and name in set(runner.model_names()):
+        return True
+    return False
 
 
 def _route_target(model_name):
     """Maps a requested model name to an ensure_server target: a fixed-model runner's name,
     a llama.cpp model path, or None (no specific model). Routing to a fixed-model backend is
     decided by that runner itself (handles_model); everything else is resolved as a .gguf on
-    disk (served by llama.cpp). An exact model_id/alias match wins over a fragment match, so
-    one runner's id being a prefix of another's (strata: "qwen3.8-flash-next", rustingstrata:
-    "qwen3.8-flash-next-rs") still routes to the runner the name names exactly. When several
-    runners claim the name exactly (a shared model - rustingstrata.model_aliases), the active
-    one wins: the engine you started keeps serving the shared name, and only a name it cannot
-    serve switches the backend."""
+    disk (served by llama.cpp). A model-switching runner (Strata with a models registry) is
+    reached through the requested model name itself - the runner resolves it to a build and
+    reloads the engine when the build differs from the loaded one. An exact model_id/alias/
+    build-id match wins over a fragment match, so one runner's id being a prefix of another's
+    (strata: "qwen3.8-flash-next", rustingstrata: "qwen3.8-flash-next-rs") still routes to
+    the runner the name names exactly. When several runners claim the name exactly (a shared
+    model - rustingstrata.model_aliases), the active one wins: the engine you started keeps
+    serving the shared name, and only a name it cannot serve switches the backend."""
     if model_name:
         name = str(model_name).strip().lower()
-        exact = [r.name for r in RUNNERS.values() if r.fixed_model and _claims_name(r, name)]
+        exact = [r for r in RUNNERS.values() if r.fixed_model and _claims_name(r, name)]
         if exact:
-            return BACKENDS.active if BACKENDS.active in exact else exact[0]
-        handled = [n for n, r in RUNNERS.items() if r.fixed_model and r.handles_model(model_name)]
+            owner = next((r for r in exact if r.name == BACKENDS.active), exact[0])
+            return name if getattr(owner, "model_switching", False) else owner.name
+        handled = [(n, r) for n, r in RUNNERS.items() if r.fixed_model and r.handles_model(model_name)]
         if handled:
-            return BACKENDS.active if BACKENDS.active in handled else handled[0]
+            owner_name, owner = next(((n, r) for n, r in handled if n == BACKENDS.active), handled[0])
+            return str(model_name).strip() if getattr(owner, "model_switching", False) else owner_name
     return resolve_model_path(model_name)
 
 def _engine_from_query(path):
@@ -802,7 +834,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(data.get("data"), list):
                     data["data"] = []
                 ids = {m.get("id") for m in data["data"]}
-                for n in [active.model_id] + list(active.model_aliases or ()):
+                for n in active.model_names():
                     if n and n not in ids:
                         data["data"].append({"id": n, "object": "model", "created": int(time.time()),
                                              "owned_by": f"local-{active.name}"})
@@ -829,7 +861,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             for runner in RUNNERS.values():
                 if not runner.fixed_model:
                     continue
-                for n in [runner.model_id] + list(runner.model_aliases or ()):
+                for n in runner.model_names():
                     if n and n not in seen:
                         seen.add(n)
                         unique_models.append({
@@ -962,7 +994,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         active_runner = BACKENDS.active_runner()
         if active_runner.fixed_model and model_name and target_path is None:
             self.send_json_error(404, f"Unknown model: {model_name} (not a llama.cpp model on disk, "
-                                      f"and not the {active_runner.name} model '{active_runner.model_id}')")
+                                      f"and not one of the {active_runner.name} models: "
+                                      f"{', '.join(active_runner.model_names())})")
             return
         desc = f"POST {self.path} [model: {model_name}, IP: {self.client_address[0]}]"
 

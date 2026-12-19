@@ -77,6 +77,13 @@ class EngineRunner(ABC):
     #: engine's id; the proxy then keeps the active engine instead of switching.
     model_aliases = ()
 
+    #: True when a fixed-model runner serves several named models by restarting its
+    #: own engine (Strata with a `models` registry in config.json). The proxy then
+    #: routes a request's model name to the runner as the target itself, and the
+    #: runner resolves it to a build (resolve_target) and reloads when it differs
+    #: from what is loaded (current_target).
+    model_switching = False
+
     #: The engine's own log file, when the runner keeps one (used by the startup banner).
     log_file = None
 
@@ -89,8 +96,8 @@ class EngineRunner(ABC):
     @abstractmethod
     def start(self, target=None):
         """Starts the engine. `target` is engine-specific (llama.cpp: a model
-        path; Strata: ignored - it serves one fixed model). Returns True when the
-        engine is up and ready, False otherwise."""
+        path; Strata: a build from its models registry, or None for the default
+        build). Returns True when the engine is up and ready, False otherwise."""
 
     @abstractmethod
     def stop(self):
@@ -108,6 +115,19 @@ class EngineRunner(ABC):
     @abstractmethod
     def handles_model(self, model_name):
         """True when a request for `model_name` should be routed to this engine."""
+
+    def model_names(self):
+        """Every model name a client can use to reach this runner (id + aliases, plus
+        the registry ids of a model-switching runner). Used by GET /v1/models."""
+        names = [self.model_id] if self.model_id else []
+        names += [a for a in (self.model_aliases or ()) if a]
+        return names
+
+    def resolve_target(self, target):
+        """The canonical target id a request names for this runner, or None when the
+        name is not one of its models. A plain fixed-model runner always resolves to
+        its model_id; a model-switching runner maps ids/aliases to build ids."""
+        return self.model_id
 
     @abstractmethod
     def status(self):
