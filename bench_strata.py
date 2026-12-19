@@ -10,6 +10,7 @@ engine-side /metrics entry of the same request (prompt_ms, decode_ms, reused, hi
 import csv
 import datetime
 import json
+import os
 import random
 import sys
 import time
@@ -17,7 +18,8 @@ import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8080"
-MODEL = "qwen3.8-flash-next-iq3_xxs"
+# STRATA_MODEL=... overrides the served model name (e.g. qwen4-35b-a3b-balanced for the Qwen4 tests).
+MODEL = os.environ.get("STRATA_MODEL", "qwen3.8-flash-next-iq3_xxs")
 
 # Natural prose corpus: slices of the Strata docs. Random word soup routes the MoE experts
 # unlike real text (hit_rate 0.84 vs 0.94+, draft acceptance 0.69 vs 0.90+) and lands below
